@@ -76,7 +76,15 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const fileFallbackRef = useRef<HTMLInputElement | null>(null);
 
-  const smootherRef = useRef(new QuadEmaSmoother({ alpha: 0.35, snapThreshold: 0.22, maxMissedFrames: 3 }));
+  const smootherRef = useRef(
+    new QuadEmaSmoother({
+      alpha: 0.35,
+      lockedAlpha: 0.14,
+      fastAlpha: 0.62,
+      snapThreshold: 0.2,
+      maxMissedFrames: 3,
+    })
+  );
   const autoCapRef = useRef(
     new AutoCaptureController({
       requiredStableFrames: 5,
@@ -465,24 +473,27 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
         const rawQuad =
           analysis.detection.method !== 'full-frame' ? analysis.detection.corners : null;
-        const smooth = smootherRef.current.update(rawQuad);
 
-        setLiveAnalysis(analysis);
-        setSmoothedQuad(smooth);
-
+        let snap: AutoCaptureSnapshot | null = null;
         if (autoCaptureRef.current) {
-          const snap = autoCapRef.current.step({
+          snap = autoCapRef.current.step({
             corners: rawQuad,
             sharpness: analysis.sharpness,
             nowMs: now,
           });
-          setAutoSnapshot(snap);
+        }
 
-          if (snap.shouldCapture) {
-            await handleCapture('auto');
-          }
-        } else {
-          setAutoSnapshot(null);
+        const isLockingOn = Boolean(
+          snap && (snap.phase === 'locking' || snap.phase === 'triggered')
+        );
+        const smooth = smootherRef.current.update(rawQuad, { locked: isLockingOn });
+
+        setLiveAnalysis(analysis);
+        setSmoothedQuad(smooth);
+        setAutoSnapshot(snap);
+
+        if (snap?.shouldCapture) {
+          await handleCapture('auto');
         }
       } catch {
         // Skip single transient frame error
@@ -754,12 +765,12 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               </svg>
             )}
 
-            {/* Center Lock Progress Ring when Auto-Capture is counting 1/5 -> 5/5 */}
+            {/* Center Circular Auto-Capture Lock-On Progress Ring directly on the scanned quad */}
             {videoRect &&
               polygonCenter &&
               autoCapture &&
               autoSnapshot &&
-              autoSnapshot.phase === 'locking' && (
+              (autoSnapshot.phase === 'locking' || autoSnapshot.phase === 'triggered') && (
                 <div
                   style={{
                     left: videoRect.left + polygonCenter.x * videoRect.width,
@@ -767,34 +778,39 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                   }}
                   className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-1"
                 >
-                  <div className="relative flex h-16 w-16 items-center justify-center rounded-full bg-black/55 backdrop-blur-sm">
-                    <svg className="h-16 w-16 -rotate-90" viewBox="0 0 64 64">
+                  <div className="relative flex h-20 w-20 items-center justify-center rounded-full bg-zinc-950/65 backdrop-blur-md ring-1 ring-emerald-400/40 shadow-xl">
+                    <svg className="h-20 w-20 -rotate-90" viewBox="0 0 80 80">
                       <circle
-                        cx="32"
-                        cy="32"
-                        r="26"
+                        cx="40"
+                        cy="40"
+                        r="32"
                         fill="none"
-                        stroke="rgba(255,255,255,0.2)"
-                        strokeWidth="4"
+                        stroke="rgba(255,255,255,0.18)"
+                        strokeWidth="5"
                       />
                       <circle
-                        cx="32"
-                        cy="32"
-                        r="26"
+                        cx="40"
+                        cy="40"
+                        r="32"
                         fill="none"
                         stroke="#10b981"
-                        strokeWidth="4"
+                        strokeWidth="5"
                         strokeLinecap="round"
-                        strokeDasharray={2 * Math.PI * 26}
+                        strokeDasharray={2 * Math.PI * 32}
                         strokeDashoffset={
-                          2 * Math.PI * 26 * (1 - autoSnapshot.progress)
+                          2 * Math.PI * 32 * (1 - autoSnapshot.progress)
                         }
                         className="transition-all duration-100"
                       />
                     </svg>
-                    <span className="absolute text-sm font-bold text-emerald-300">
-                      {autoSnapshot.stableFrames}/{autoSnapshot.requiredFrames}
-                    </span>
+                    <div className="absolute inset-0 flex flex-col items-center justify-center tabular-nums">
+                      <span className="text-base font-bold leading-none text-emerald-300">
+                        {autoSnapshot.stableFrames}/{autoSnapshot.requiredFrames}
+                      </span>
+                      <span className="mt-0.5 text-[9px] font-semibold uppercase tracking-wider text-emerald-200/90">
+                        {autoSnapshot.phase === 'triggered' ? 'CHỤP!' : 'KHÓA GÓC'}
+                      </span>
+                    </div>
                   </div>
                 </div>
               )}

@@ -107,7 +107,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     setShowOriginalCompare(false);
   }, [page.id]);
 
-  // Precision magnifier loupe while dragging a corner
+  // Precision 2.5x magnifier loupe while dragging any corner or midpoint handle
   useEffect(() => {
     if (!loupePoint || !loupeCanvasRef.current || !originalImgRef.current) return;
     const img = originalImgRef.current;
@@ -118,33 +118,43 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     if (!ctx) return;
 
     const size = canvas.width;
-    const zoomFactor = 2.6;
-    const srcSpan = Math.min(img.naturalWidth, img.naturalHeight) / (zoomFactor * 4);
+    const LOUPE_ZOOM = 2.5;
+    // Compute rendered-pixel-to-natural-pixel scale for true 2.5x visual zoom
+    const displayW = img.clientWidth || img.naturalWidth;
+    const displayH = img.clientHeight || img.naturalHeight;
+    const scaleX = img.naturalWidth / Math.max(1, displayW);
+    const scaleY = img.naturalHeight / Math.max(1, displayH);
+    const srcW = (size / LOUPE_ZOOM) * scaleX;
+    const srcH = (size / LOUPE_ZOOM) * scaleY;
+
     const cx = loupePoint.x * img.naturalWidth;
     const cy = loupePoint.y * img.naturalHeight;
 
     ctx.clearRect(0, 0, size, size);
     ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, size, size);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(
       img,
-      cx - srcSpan / 2,
-      cy - srcSpan / 2,
-      srcSpan,
-      srcSpan,
+      cx - srcW / 2,
+      cy - srcH / 2,
+      srcW,
+      srcH,
       0,
       0,
       size,
       size
     );
 
+    // Subtle precision crosshair
     ctx.strokeStyle = '#4f46e5';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(size / 2, 12);
-    ctx.lineTo(size / 2, size - 12);
-    ctx.moveTo(12, size / 2);
-    ctx.lineTo(size - 12, size / 2);
+    ctx.moveTo(size / 2, 14);
+    ctx.lineTo(size / 2, size - 14);
+    ctx.moveTo(14, size / 2);
+    ctx.lineTo(size - 14, size / 2);
     ctx.stroke();
 
     ctx.beginPath();
@@ -324,6 +334,10 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         y: clamp01(dragTarget.startQuad[i2].y + dy),
       };
       setCorners(next);
+      setLoupePoint({
+        x: (next[i1].x + next[i2].x) / 2,
+        y: (next[i1].y + next[i2].y) / 2,
+      });
     }
   };
 
@@ -344,11 +358,46 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   };
 
   const polygonStr = corners.map((c) => `${c.x * 100},${c.y * 100}`).join(' ');
-  const midpoints: Point2D[] = [0, 1, 2, 3].map((i) => {
+  const midpoints: Array<{ x: number; y: number; angleDeg: number }> = [0, 1, 2, 3].map((i) => {
     const a = corners[i];
     const b = corners[(i + 1) % 4];
-    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    return {
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+      angleDeg: (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI,
+    };
   });
+
+  // Bilinear perspective 3x3 guide lines inside the selected 4-corner quadrilateral
+  const lerpPt = (a: Point2D, b: Point2D, t: number): Point2D => ({
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+  });
+  const grid3x3Lines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [
+    1 / 3,
+    2 / 3,
+  ].flatMap((t) => {
+    const top = lerpPt(corners[0], corners[1], t);
+    const bottom = lerpPt(corners[3], corners[2], t);
+    const left = lerpPt(corners[0], corners[3], t);
+    const right = lerpPt(corners[1], corners[2], t);
+    return [
+      { x1: top.x * 100, y1: top.y * 100, x2: bottom.x * 100, y2: bottom.y * 100 },
+      { x1: left.x * 100, y1: left.y * 100, x2: right.x * 100, y2: right.y * 100 },
+    ];
+  });
+
+  // Auto finger-dodging placement for 2.5x magnifier loupe inside canvas viewport:
+  // Jumps to the opposite corner whenever the dragged handle approaches the top edge.
+  const loupePositionClass = (() => {
+    if (!loupePoint) return 'left-4 top-4';
+    const nearTop = loupePoint.y < 0.38;
+    const onLeftHalf = loupePoint.x < 0.5;
+    if (nearTop) {
+      return onLeftHalf ? 'right-4 bottom-20' : 'left-4 bottom-20';
+    }
+    return onLeftHalf ? 'right-4 top-4' : 'left-4 top-4';
+  })();
 
   const renderInspectorControls = () => (
     <div className="space-y-5">
@@ -584,19 +633,37 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                 />
                 <polygon
                   points={polygonStr}
-                  fill="rgba(79, 70, 229, 0.08)"
+                  fill="rgba(79, 70, 229, 0.06)"
                   stroke="#4f46e5"
                   strokeWidth="2"
                   vectorEffect="non-scaling-stroke"
                 />
+                {/* Subtle Perspective 3x3 Alignment Grid inside the selected document */}
+                {grid3x3Lines.map((ln, idx) => (
+                  <line
+                    key={`grid3x3-${idx}`}
+                    x1={ln.x1}
+                    y1={ln.y1}
+                    x2={ln.x2}
+                    y2={ln.y2}
+                    stroke="rgba(255, 255, 255, 0.55)"
+                    strokeWidth="1"
+                    strokeDasharray="3 3"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ))}
               </svg>
 
-              {/* Edge Midpoint Handles */}
+              {/* 4 Tangent Edge Midpoint Handles */}
               {midpoints.map((mid, idx) => (
                 <button
                   key={`edge-${idx}`}
                   type="button"
-                  style={{ left: `${mid.x * 100}%`, top: `${mid.y * 100}%` }}
+                  style={{
+                    left: `${mid.x * 100}%`,
+                    top: `${mid.y * 100}%`,
+                    transform: `translate(-50%, -50%) rotate(${mid.angleDeg}deg)`,
+                  }}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     e.currentTarget.setPointerCapture(e.pointerId);
@@ -608,10 +675,12 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                         startPt: pt,
                         startQuad: corners,
                       });
+                      setLoupePoint({ x: mid.x, y: mid.y });
                     }
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 h-3.5 w-3.5 rounded-full bg-white border-2 border-indigo-600 shadow hover:scale-125 transition touch-none cursor-move"
-                  aria-label={`Kéo cạnh ${idx + 1}`}
+                  className="absolute h-2.5 w-6 rounded-full bg-white border-2 border-indigo-600 shadow-md hover:scale-125 transition-transform touch-none cursor-move"
+                  aria-label={`Kéo cạnh giữa ${idx + 1}`}
+                  title="Kéo cạnh giữa"
                 />
               ))}
 
@@ -636,13 +705,6 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                   </button>
                 );
               })}
-
-              {/* Precision Magnifier Loupe */}
-              {loupePoint && (
-                <div className="pointer-events-none fixed left-6 top-20 z-30 overflow-hidden rounded-full border-2 border-indigo-600 bg-zinc-950 shadow-xl">
-                  <canvas ref={loupeCanvasRef} width={128} height={128} className="block" />
-                </div>
-              )}
             </div>
           ) : (
             <div
@@ -654,6 +716,20 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                 alt={showOriginalCompare ? 'Ảnh gốc' : 'Bản quét đã xử lý'}
                 className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
+            </div>
+          )}
+
+          {/* 2.5x Precision Magnifier Loupe (Auto-Dodges Finger to Opposite Canvas Corner) */}
+          {mode === 'crop' && loupePoint && (
+            <div
+              className={`pointer-events-none absolute ${loupePositionClass} z-30 flex flex-col items-center gap-1 transition-all duration-150`}
+            >
+              <div className="overflow-hidden rounded-full border-2 border-indigo-600 bg-zinc-950 shadow-xl ring-2 ring-white/80 dark:ring-zinc-900">
+                <canvas ref={loupeCanvasRef} width={132} height={132} className="block" />
+              </div>
+              <span className="rounded-full bg-zinc-900/85 px-2 py-0.5 text-[10px] font-semibold text-white tabular-nums backdrop-blur-sm">
+                2.5×
+              </span>
             </div>
           )}
 

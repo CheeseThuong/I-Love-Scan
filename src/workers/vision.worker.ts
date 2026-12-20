@@ -10,11 +10,12 @@ import type {
   VisionEngineStatus,
 } from '../types/scanner';
 import type {
-  ComposeCccdOutput,
-  IngestAndDetectOutput,
+  ComposeCccdWire,
+  IngestAndDetectWire,
+  TransferableImage,
   VisionRequest,
   VisionResponse,
-  WarpAndEnhanceOutput,
+  WarpAndEnhanceWire,
 } from '../types/workers';
 import {
   DEFAULT_FULL_FRAME_QUAD,
@@ -36,6 +37,8 @@ import {
 
 declare const self: DedicatedWorkerGlobalScope;
 
+const THUMBNAIL_JPEG_QUALITY = 0.75;
+
 let cvInstance: CvModule | null = null;
 let cvDetector: OpenCvDocDetector | null = null;
 let onnxDetector: OnnxDocDetector | null = null;
@@ -52,7 +55,6 @@ async function loadOpenCV(): Promise<CvModule> {
   }
   const scriptText = await response.text();
 
-  // Execute UMD OpenCV bundle safely in module worker with explicit root=self
   const factory = new Function(
     'workerGlobal',
     `
@@ -78,9 +80,7 @@ async function loadOpenCV(): Promise<CvModule> {
     throw new Error('OpenCV.js không trả về đối tượng cv hợp lệ.');
   }
 
-  // CRITICAL: Emscripten OpenCV.js returns a thenable whose .then() resolves to ITSELF
-  // while keeping .then defined — awaiting it directly or returning it from an async
-  // function causes an infinite Promise assimilation loop unless `delete mod.then` runs first.
+  // Delete Emscripten self-resolving .then before Promise resolution to avoid infinite loop
   const resolved = await new Promise<CvModule>((resolve, reject) => {
     try {
       if (typeof rawCv.Mat === 'function') {
@@ -134,7 +134,7 @@ async function initOnnxDetector(cv: CvModule): Promise<OnnxDocDetector> {
   const loaded = await detector.loadFirstAvailable(sources);
   if (!loaded) {
     console.info(
-      '[vision.worker] Không tìm thấy model ONNX hợp lệ trong /public/models/ — tự động chuyển sang OpenCV Bilateral + Multi-Canny fallback.',
+      '[vision.worker] Không tìm thấy model ONNX hợp lệ trong /public/models/ — tự động dùng OpenCV Lab-CLAHE + HSV-S Multi-Strategy.',
       detector.loadErrors
     );
   }
@@ -166,7 +166,20 @@ async function ensureInitialized(): Promise<VisionEngineStatus> {
   return initPromise;
 }
 
-// ==================== IMAGE / CANVAS HELPERS ====================
+// ==================== TRANSFERABLE & CANVAS HELPERS ====================
+
+async function decodeTransferableImage(image: TransferableImage): Promise<ImageBitmap> {
+  const blob = new Blob([image.buffer], { type: image.mimeType || 'image/jpeg' });
+  return createImageBitmap(blob);
+}
+
+async function blobToTransferable(blob: Blob): Promise<TransferableImage> {
+  const buffer = await blob.arrayBuffer();
+  return {
+    buffer,
+    mimeType: blob.type || 'image/jpeg',
+  };
+}
 
 async function bitmapToRgbaMat(
   cv: CvModule,
@@ -182,23 +195,28 @@ async function bitmapToRgbaMat(
   const targetH = Math.max(16, Math.round(srcH * scale));
 
   const canvas = new OffscreenCanvas(targetW, targetH);
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-  const imageData = ctx.getImageData(0, 0, targetW, targetH);
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    const imageData = ctx.getImageData(0, 0, targetW, targetH);
 
-  const mat = scope.track(new cv.Mat(targetH, targetW, cv.CV_8UC4));
-  mat.data.set(imageData.data);
-  return mat;
+    const mat = scope.track(new cv.Mat(targetH, targetW, cv.CV_8UC4));
+    mat.data.set(imageData.data);
+    return mat;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
-async function bitmapToNormalizedBlob(
+async function bitmapToNormalizedTransferable(
   bitmap: ImageBitmap,
   maxLongEdge: number,
   quality = 0.92
-): Promise<{ blob: Blob; width: number; height: number }> {
+): Promise<{ image: TransferableImage; width: number; height: number }> {
   const srcW = bitmap.width;
   const srcH = bitmap.height;
   const longEdge = Math.max(srcW, srcH);
@@ -207,49 +225,82 @@ async function bitmapToNormalizedBlob(
   const outH = Math.max(1, Math.round(srcH * scale));
 
   const canvas = new OffscreenCanvas(outW, outH);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(bitmap, 0, 0, outW, outH);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, outW, outH);
 
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
-  return { blob, width: outW, height: outH };
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    const image = await blobToTransferable(blob);
+    return { image, width: outW, height: outH };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
-async function rgbaMatToBlobAndThumb(
+/**
+ * Encodes a processed RGBA cv.Mat into:
+ *  - High-res processed JPEG (quality 0.92) as a Transferable ArrayBuffer
+ *  - Lightweight thumbnail JPEG (width/long edge <= 360px, quality 0.75) as a Transferable ArrayBuffer
+ */
+async function rgbaMatToTransferables(
   rgbaMat: CvMat,
   quality = 0.92
-): Promise<{ processedBlob: Blob; thumbnailBlob: Blob; width: number; height: number }> {
+): Promise<{
+  processedImage: TransferableImage;
+  thumbnailImage: TransferableImage;
+  width: number;
+  height: number;
+}> {
   const width = rgbaMat.cols;
   const height = rgbaMat.rows;
 
-  // Copy bytes from WASM heap BEFORE Mat is deleted
+  // Copy bytes from WASM heap BEFORE Mat is deleted in finally
   const rgbaCopy = new Uint8ClampedArray(rgbaMat.data);
   const imageData = new ImageData(rgbaCopy, width, height);
 
   const canvas = new OffscreenCanvas(width, height);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
-  ctx.putImageData(imageData, 0, 0);
-  const processedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+  const thumbCanvas = new OffscreenCanvas(1, 1);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
+    ctx.putImageData(imageData, 0, 0);
+    const processedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
 
-  // Generate <= 420px thumbnail Blob
-  const longEdge = Math.max(width, height);
-  const thumbScale = longEdge > THUMBNAIL_LONG_EDGE ? THUMBNAIL_LONG_EDGE / longEdge : 1;
-  const thumbW = Math.max(1, Math.round(width * thumbScale));
-  const thumbH = Math.max(1, Math.round(height * thumbScale));
-  const thumbCanvas = new OffscreenCanvas(thumbW, thumbH);
-  const thumbCtx = thumbCanvas.getContext('2d');
-  if (!thumbCtx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
-  thumbCtx.imageSmoothingEnabled = true;
-  thumbCtx.imageSmoothingQuality = 'high';
-  thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
-  const thumbnailBlob = await thumbCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.82 });
+    // Pre-generate 360px JPEG 0.75 thumbnail for instant 60fps grid scrolling
+    const longEdge = Math.max(width, height);
+    const thumbScale = longEdge > THUMBNAIL_LONG_EDGE ? THUMBNAIL_LONG_EDGE / longEdge : 1;
+    const thumbW = Math.max(1, Math.round(width * thumbScale));
+    const thumbH = Math.max(1, Math.round(height * thumbScale));
+    thumbCanvas.width = thumbW;
+    thumbCanvas.height = thumbH;
+    const thumbCtx = thumbCanvas.getContext('2d');
+    if (!thumbCtx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
+    thumbCtx.imageSmoothingEnabled = true;
+    thumbCtx.imageSmoothingQuality = 'high';
+    thumbCtx.drawImage(canvas, 0, 0, thumbW, thumbH);
+    const thumbnailBlob = await thumbCanvas.convertToBlob({
+      type: 'image/jpeg',
+      quality: THUMBNAIL_JPEG_QUALITY,
+    });
 
-  return { processedBlob, thumbnailBlob, width, height };
+    const [processedImage, thumbnailImage] = await Promise.all([
+      blobToTransferable(processedBlob),
+      blobToTransferable(thumbnailBlob),
+    ]);
+
+    return { processedImage, thumbnailImage, width, height };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
+  }
 }
 
 // ==================== HYBRID 4-CORNER DETECTOR ====================
@@ -279,8 +330,7 @@ async function detectCornersOnMat(
   const onnxMethod: DetectionMethod =
     onnxResult?.kind === 'segmentation' ? 'onnx-seg' : 'onnx';
 
-  // Fast path for live camera stream (15–30 FPS): trust confident ONNX directly without
-  // paying for redundant classical bilateral+multi-Canny on every video frame.
+  // Fast path on live camera stream (15–30 FPS) when ONNX returns high-confidence corners
   if (liveMode && onnxResult && onnxResult.confidence >= 0.52) {
     return {
       corners: onnxResult.corners,
@@ -291,11 +341,11 @@ async function detectCornersOnMat(
     };
   }
 
-  // Advanced OpenCV detector (Bilateral + Multi-threshold Canny + Area & Right-Angle scoring)
+  // Multi-strategy OpenCV detector (Lab-CLAHE + HSV-S, 5x5x3 MORPH_CLOSE, 4-line recovery, Sobel gradient scoring)
   const cvResult = cvDetector
     ? cvDetector.detect(rgba, {
         workLongEdge: liveMode ? 360 : 720,
-        minAreaFraction: minAreaFraction ?? (liveMode ? 0.04 : 0.045),
+        minAreaFraction: minAreaFraction ?? (liveMode ? 0.04 : 0.05),
       })
     : null;
 
@@ -311,7 +361,7 @@ async function detectCornersOnMat(
       ) / 4;
 
     if (meanDelta <= 0.05) {
-      // Strong consensus: fuse ONNX semantic localization with OpenCV crisp sub-pixel edges
+      // Strong agreement: fuse ONNX semantic localization + OpenCV sharp gradient edges
       const wCv = 0.58;
       const wOnnx = 0.42;
       const fused = [0, 1, 2, 3].map((i) => ({
@@ -361,8 +411,6 @@ async function analyzeLiveFrame(
 
   const scope = new MatScope();
   try {
-    // Decode once into <= 480px RGBA Mat shared by ONNX (resized to 256x256), OpenCV fallback,
-    // and Laplacian Variance sharpness evaluation — zero duplicate canvas readbacks.
     const workRgba = await bitmapToRgbaMat(cv, bitmap, 480, scope);
 
     const detection = await detectCornersOnMat(workRgba, {
@@ -422,7 +470,6 @@ function normalizeIlluminationChannel(
   const h = singleChannel.rows;
   const w = singleChannel.cols;
 
-  // Compute smooth illumination background at 1/4 resolution for speed & quality
   const smallW = Math.max(16, Math.round(w / 4));
   const smallH = Math.max(16, Math.round(h / 4));
   const small = scope.track(new cv.Mat());
@@ -435,7 +482,6 @@ function normalizeIlluminationChannel(
   const bg = scope.track(new cv.Mat());
   cv.resize(smallBlur, bg, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
 
-  // Clamp background floor to avoid divide-by-zero in dark shadow corners
   const floorMat = scope.track(new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(22)));
   const safeBg = scope.track(new cv.Mat());
   cv.max(bg, floorMat, safeBg);
@@ -621,7 +667,7 @@ async function warpAndEnhanceBitmap(
   contrast: number,
   rotation: RotationAngle,
   maxLongEdge: number
-): Promise<WarpAndEnhanceOutput> {
+): Promise<WarpAndEnhanceWire> {
   const start = performance.now();
   const cv = await loadOpenCV();
 
@@ -651,12 +697,12 @@ async function warpAndEnhanceBitmap(
       scope
     );
 
-    const { processedBlob, thumbnailBlob, width, height } =
-      await rgbaMatToBlobAndThumb(filteredMat, 0.92);
+    const { processedImage, thumbnailImage, width, height } =
+      await rgbaMatToTransferables(filteredMat, 0.92);
 
     return {
-      processedBlob,
-      thumbnailBlob,
+      processedImage,
+      thumbnailImage,
       width,
       height,
       durationMs: Math.round(performance.now() - start),
@@ -668,31 +714,25 @@ async function warpAndEnhanceBitmap(
 
 // ==================== 2-SIDE CCCD A4 COMPOSITION ====================
 
-/**
- * Perspective-warps front & back Vietnamese CCCD (ISO/IEC 7810 ID-1: 85.6 x 53.98 mm)
- * cards using OpenCV.js and composes them cleanly onto a print-ready white A4 page
- * (1654 x 2339 px @ 200 DPI, strictly <= 2400px cap).
- */
 async function composeCccdA4(params: {
-  frontBlob: Blob;
+  frontImage: TransferableImage;
   frontCorners?: QuadPoints;
-  backBlob: Blob;
+  backImage: TransferableImage;
   backCorners?: QuadPoints;
   useOnnx: boolean;
   filter: FilterMode;
-}): Promise<ComposeCccdOutput> {
+}): Promise<ComposeCccdWire> {
   const start = performance.now();
   await ensureInitialized();
   const cv = await loadOpenCV();
 
   const A4_W = 1654;
   const A4_H = 2339;
-  // ISO 7810 ID-1 card aspect 85.6 / 53.98 ≈ 1.5858; scaled generously for sharp print/OCR
   const CARD_W = 1080;
-  const CARD_H = Math.round(CARD_W / 1.5858); // 681 px
+  const CARD_H = Math.round(CARD_W / 1.5858);
 
-  const frontBitmap = await createImageBitmap(params.frontBlob);
-  const backBitmap = await createImageBitmap(params.backBlob);
+  const frontBitmap = await decodeTransferableImage(params.frontImage);
+  const backBitmap = await decodeTransferableImage(params.backImage);
 
   const scope = new MatScope();
   try {
@@ -713,7 +753,6 @@ async function composeCccdA4(params: {
 
       const warped = warpMatByQuad(cv, srcMat, quad, 1600, scope);
 
-      // Ensure horizontal landscape ID card orientation
       let landscape = warped;
       if (warped.rows > warped.cols) {
         landscape = scope.track(new cv.Mat());
@@ -729,7 +768,6 @@ async function composeCccdA4(params: {
     const frontCard = await prepareCard(frontBitmap, params.frontCorners);
     const backCard = await prepareCard(backBitmap, params.backCorners);
 
-    // Pure white A4 canvas
     const a4Canvas = scope.track(
       new cv.Mat(A4_H, A4_W, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255))
     );
@@ -744,7 +782,6 @@ async function composeCccdA4(params: {
     const backRoi = scope.track(a4Canvas.roi(new cv.Rect(marginX, bottomY, CARD_W, CARD_H)));
     backCard.copyTo(backRoi);
 
-    // Crisp 2px light-slate trim guide around both cards
     const borderColor = new cv.Scalar(203, 213, 225, 255);
     cv.rectangle(
       a4Canvas,
@@ -761,13 +798,12 @@ async function composeCccdA4(params: {
       2
     );
 
-    const { processedBlob, thumbnailBlob, width, height } =
-      await rgbaMatToBlobAndThumb(a4Canvas, 0.93);
+    const { processedImage, thumbnailImage, width, height } =
+      await rgbaMatToTransferables(a4Canvas, 0.93);
 
     return {
-      originalBlob: processedBlob,
-      processedBlob,
-      thumbnailBlob,
+      processedImage,
+      thumbnailImage,
       width,
       height,
       durationMs: Math.round(performance.now() - start),
@@ -779,7 +815,7 @@ async function composeCccdA4(params: {
   }
 }
 
-// ==================== WORKER MESSAGE DISPATCH ====================
+// ==================== WORKER MESSAGE DISPATCH (ZERO-COPY TRANSFERABLES) ====================
 
 self.onmessage = async (event: MessageEvent<VisionRequest>) => {
   const req = event.data;
@@ -827,7 +863,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
       }
 
       case 'detect-corners': {
-        const bitmap = await createImageBitmap(req.payload.blob);
+        const bitmap = await decodeTransferableImage(req.payload.image);
         try {
           const detection = await detectCornersOnBitmap(bitmap, req.payload.useOnnx);
           const res: VisionResponse = {
@@ -844,23 +880,23 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
       }
 
       case 'ingest-and-detect': {
-        const { blob, useOnnx, autoWarp, filter, maxLongEdge } = req.payload;
+        const { image, useOnnx, autoWarp, filter, maxLongEdge } = req.payload;
         const capEdge = Math.min(maxLongEdge, MAX_STORAGE_LONG_EDGE);
-        const rawBitmap = await createImageBitmap(blob);
-        let normBlob: Blob;
+        const rawBitmap = await decodeTransferableImage(image);
+        let originalImage: TransferableImage;
         let originalWidth: number;
         let originalHeight: number;
 
         try {
-          const norm = await bitmapToNormalizedBlob(rawBitmap, capEdge, 0.93);
-          normBlob = norm.blob;
+          const norm = await bitmapToNormalizedTransferable(rawBitmap, capEdge, 0.93);
+          originalImage = norm.image;
           originalWidth = norm.width;
           originalHeight = norm.height;
         } finally {
           rawBitmap.close();
         }
 
-        const normBitmap = await createImageBitmap(normBlob);
+        const normBitmap = await decodeTransferableImage(originalImage);
         try {
           const detection = await detectCornersOnBitmap(normBitmap, useOnnx);
           const cornersToUse = autoWarp ? detection.corners : DEFAULT_FULL_FRAME_QUAD;
@@ -874,10 +910,10 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             capEdge
           );
 
-          const data: IngestAndDetectOutput = {
-            originalBlob: normBlob,
-            processedBlob: warped.processedBlob,
-            thumbnailBlob: warped.thumbnailBlob,
+          const data: IngestAndDetectWire = {
+            originalImage,
+            processedImage: warped.processedImage,
+            thumbnailImage: warped.thumbnailImage,
             originalWidth,
             originalHeight,
             width: warped.width,
@@ -891,7 +927,11 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             type: 'ingest-and-detect',
             data,
           };
-          self.postMessage(res);
+          self.postMessage(res, [
+            data.originalImage.buffer,
+            data.processedImage.buffer,
+            data.thumbnailImage.buffer,
+          ]);
         } finally {
           normBitmap.close();
         }
@@ -900,7 +940,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
 
       case 'warp-and-enhance': {
         const {
-          originalBlob,
+          originalImage,
           corners,
           filter,
           brightness,
@@ -908,7 +948,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
           rotation,
           maxLongEdge,
         } = req.payload;
-        const bitmap = await createImageBitmap(originalBlob);
+        const bitmap = await decodeTransferableImage(originalImage);
         try {
           const output = await warpAndEnhanceBitmap(
             bitmap,
@@ -925,7 +965,10 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             type: 'warp-and-enhance',
             data: output,
           };
-          self.postMessage(res);
+          self.postMessage(res, [
+            output.processedImage.buffer,
+            output.thumbnailImage.buffer,
+          ]);
         } finally {
           bitmap.close();
         }
@@ -940,7 +983,10 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
           type: 'compose-cccd',
           data: output,
         };
-        self.postMessage(res);
+        self.postMessage(res, [
+          output.processedImage.buffer,
+          output.thumbnailImage.buffer,
+        ]);
         break;
       }
     }

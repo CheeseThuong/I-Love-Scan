@@ -8,10 +8,14 @@ import type {
 } from '../../types/scanner';
 import type {
   ComposeCccdOutput,
+  ComposeCccdWire,
   IngestAndDetectOutput,
+  IngestAndDetectWire,
+  TransferableImage,
   VisionRequest,
   VisionResponse,
   WarpAndEnhanceOutput,
+  WarpAndEnhanceWire,
 } from '../../types/workers';
 import { MAX_STORAGE_LONG_EDGE } from '../../utils/geometry';
 
@@ -21,6 +25,18 @@ type VisionRequestBody = DistributiveOmit<VisionRequest, 'id'>;
 interface PendingCall<T> {
   resolve: (value: T) => void;
   reject: (reason: Error) => void;
+}
+
+async function blobToTransferable(blob: Blob): Promise<TransferableImage> {
+  const buffer = await blob.arrayBuffer();
+  return {
+    buffer,
+    mimeType: blob.type || 'image/jpeg',
+  };
+}
+
+function transferableToBlob(image: TransferableImage): Blob {
+  return new Blob([image.buffer], { type: image.mimeType || 'image/jpeg' });
 }
 
 class VisionWorkerClient {
@@ -81,30 +97,49 @@ class VisionWorkerClient {
     return this.call<VisionEngineStatus>({ type: 'get-status' });
   }
 
-  ingestAndDetect(params: {
+  async ingestAndDetect(params: {
     blob: Blob;
     useOnnx?: boolean;
     autoWarp?: boolean;
     filter?: FilterMode;
     maxLongEdge?: number;
   }): Promise<IngestAndDetectOutput> {
-    return this.call<IngestAndDetectOutput>({
-      type: 'ingest-and-detect',
-      payload: {
-        blob: params.blob,
-        useOnnx: params.useOnnx ?? true,
-        autoWarp: params.autoWarp ?? true,
-        filter: params.filter ?? 'magic-color',
-        maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+    const image = await blobToTransferable(params.blob);
+    const wire = await this.call<IngestAndDetectWire>(
+      {
+        type: 'ingest-and-detect',
+        payload: {
+          image,
+          useOnnx: params.useOnnx ?? true,
+          autoWarp: params.autoWarp ?? true,
+          filter: params.filter ?? 'magic-color',
+          maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+        },
       },
-    });
+      [image.buffer]
+    );
+
+    return {
+      originalBlob: transferableToBlob(wire.originalImage),
+      processedBlob: transferableToBlob(wire.processedImage),
+      thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+      originalWidth: wire.originalWidth,
+      originalHeight: wire.originalHeight,
+      width: wire.width,
+      height: wire.height,
+      detection: wire.detection,
+    };
   }
 
-  detectCorners(blob: Blob, useOnnx = true): Promise<CornerDetectionResult> {
-    return this.call<CornerDetectionResult>({
-      type: 'detect-corners',
-      payload: { blob, useOnnx },
-    });
+  async detectCorners(blob: Blob, useOnnx = true): Promise<CornerDetectionResult> {
+    const image = await blobToTransferable(blob);
+    return this.call<CornerDetectionResult>(
+      {
+        type: 'detect-corners',
+        payload: { image, useOnnx },
+      },
+      [image.buffer]
+    );
   }
 
   detectLiveFrame(
@@ -126,7 +161,7 @@ class VisionWorkerClient {
     );
   }
 
-  warpAndEnhance(params: {
+  async warpAndEnhance(params: {
     originalBlob: Blob;
     corners: QuadPoints;
     filter: FilterMode;
@@ -135,21 +170,33 @@ class VisionWorkerClient {
     rotation: RotationAngle;
     maxLongEdge?: number;
   }): Promise<WarpAndEnhanceOutput> {
-    return this.call<WarpAndEnhanceOutput>({
-      type: 'warp-and-enhance',
-      payload: {
-        originalBlob: params.originalBlob,
-        corners: params.corners,
-        filter: params.filter,
-        brightness: params.brightness,
-        contrast: params.contrast,
-        rotation: params.rotation,
-        maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+    const originalImage = await blobToTransferable(params.originalBlob);
+    const wire = await this.call<WarpAndEnhanceWire>(
+      {
+        type: 'warp-and-enhance',
+        payload: {
+          originalImage,
+          corners: params.corners,
+          filter: params.filter,
+          brightness: params.brightness,
+          contrast: params.contrast,
+          rotation: params.rotation,
+          maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+        },
       },
-    });
+      [originalImage.buffer]
+    );
+
+    return {
+      processedBlob: transferableToBlob(wire.processedImage),
+      thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+      width: wire.width,
+      height: wire.height,
+      durationMs: wire.durationMs,
+    };
   }
 
-  composeCccd(params: {
+  async composeCccd(params: {
     frontBlob: Blob;
     frontCorners?: QuadPoints;
     backBlob: Blob;
@@ -157,17 +204,35 @@ class VisionWorkerClient {
     useOnnx?: boolean;
     filter?: FilterMode;
   }): Promise<ComposeCccdOutput> {
-    return this.call<ComposeCccdOutput>({
-      type: 'compose-cccd',
-      payload: {
-        frontBlob: params.frontBlob,
-        frontCorners: params.frontCorners,
-        backBlob: params.backBlob,
-        backCorners: params.backCorners,
-        useOnnx: params.useOnnx ?? true,
-        filter: params.filter ?? 'magic-color',
+    const [frontImage, backImage] = await Promise.all([
+      blobToTransferable(params.frontBlob),
+      blobToTransferable(params.backBlob),
+    ]);
+
+    const wire = await this.call<ComposeCccdWire>(
+      {
+        type: 'compose-cccd',
+        payload: {
+          frontImage,
+          frontCorners: params.frontCorners,
+          backImage,
+          backCorners: params.backCorners,
+          useOnnx: params.useOnnx ?? true,
+          filter: params.filter ?? 'magic-color',
+        },
       },
-    });
+      [frontImage.buffer, backImage.buffer]
+    );
+
+    const processedBlob = transferableToBlob(wire.processedImage);
+    return {
+      originalBlob: processedBlob,
+      processedBlob,
+      thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+      width: wire.width,
+      height: wire.height,
+      durationMs: wire.durationMs,
+    };
   }
 }
 

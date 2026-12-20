@@ -11,6 +11,12 @@ import type {
   VisionEngineStatus,
 } from './scanner';
 
+/** Zero-copy Transferable image payload sent across Main Thread <-> Web Worker boundaries */
+export interface TransferableImage {
+  buffer: ArrayBuffer;
+  mimeType: string;
+}
+
 // ==================== VISION WORKER PROTOCOL ====================
 
 export type VisionRequest =
@@ -20,7 +26,7 @@ export type VisionRequest =
       id: string;
       type: 'ingest-and-detect';
       payload: {
-        blob: Blob;
+        image: TransferableImage;
         useOnnx: boolean;
         autoWarp: boolean;
         filter: FilterMode;
@@ -31,7 +37,7 @@ export type VisionRequest =
       id: string;
       type: 'detect-corners';
       payload: {
-        blob: Blob;
+        image: TransferableImage;
         useOnnx: boolean;
       };
     }
@@ -39,6 +45,7 @@ export type VisionRequest =
       id: string;
       type: 'detect-live-frame';
       payload: {
+        /** Zero-copy Transferable ImageBitmap */
         bitmap: ImageBitmap;
         useOnnx: boolean;
         sharpnessThreshold?: number;
@@ -47,21 +54,9 @@ export type VisionRequest =
     }
   | {
       id: string;
-      type: 'compose-cccd';
-      payload: {
-        frontBlob: Blob;
-        frontCorners?: QuadPoints;
-        backBlob: Blob;
-        backCorners?: QuadPoints;
-        useOnnx: boolean;
-        filter: FilterMode;
-      };
-    }
-  | {
-      id: string;
       type: 'warp-and-enhance';
       payload: {
-        originalBlob: Blob;
+        originalImage: TransferableImage;
         corners: QuadPoints;
         filter: FilterMode;
         brightness: number;
@@ -69,8 +64,49 @@ export type VisionRequest =
         rotation: RotationAngle;
         maxLongEdge: number;
       };
+    }
+  | {
+      id: string;
+      type: 'compose-cccd';
+      payload: {
+        frontImage: TransferableImage;
+        frontCorners?: QuadPoints;
+        backImage: TransferableImage;
+        backCorners?: QuadPoints;
+        useOnnx: boolean;
+        filter: FilterMode;
+      };
     };
 
+/** Wire transfer shapes returned by vision.worker.ts (zero-copy Transferable ArrayBuffers) */
+export interface IngestAndDetectWire {
+  originalImage: TransferableImage;
+  processedImage: TransferableImage;
+  thumbnailImage: TransferableImage;
+  originalWidth: number;
+  originalHeight: number;
+  width: number;
+  height: number;
+  detection: CornerDetectionResult;
+}
+
+export interface WarpAndEnhanceWire {
+  processedImage: TransferableImage;
+  thumbnailImage: TransferableImage;
+  width: number;
+  height: number;
+  durationMs: number;
+}
+
+export interface ComposeCccdWire {
+  processedImage: TransferableImage;
+  thumbnailImage: TransferableImage;
+  width: number;
+  height: number;
+  durationMs: number;
+}
+
+/** High-level Blob shapes exposed to the UI / Dexie layer by visionClient.ts */
 export interface IngestAndDetectOutput {
   originalBlob: Blob;
   processedBlob: Blob;
@@ -102,11 +138,11 @@ export interface ComposeCccdOutput {
 export type VisionResponse =
   | { id: string; ok: true; type: 'init'; data: VisionEngineStatus }
   | { id: string; ok: true; type: 'get-status'; data: VisionEngineStatus }
-  | { id: string; ok: true; type: 'ingest-and-detect'; data: IngestAndDetectOutput }
+  | { id: string; ok: true; type: 'ingest-and-detect'; data: IngestAndDetectWire }
   | { id: string; ok: true; type: 'detect-corners'; data: CornerDetectionResult }
   | { id: string; ok: true; type: 'detect-live-frame'; data: LiveFrameAnalysis }
-  | { id: string; ok: true; type: 'warp-and-enhance'; data: WarpAndEnhanceOutput }
-  | { id: string; ok: true; type: 'compose-cccd'; data: ComposeCccdOutput }
+  | { id: string; ok: true; type: 'warp-and-enhance'; data: WarpAndEnhanceWire }
+  | { id: string; ok: true; type: 'compose-cccd'; data: ComposeCccdWire }
   | { id: string; ok: false; error: string };
 
 // ==================== OCR WORKER PROTOCOL ====================
@@ -193,4 +229,3 @@ export type ExportMessage =
       ok: false;
       error: string;
     };
-

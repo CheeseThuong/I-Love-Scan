@@ -15,6 +15,11 @@ export interface CvRect {
   height: number;
 }
 
+export interface CvPoint {
+  x: number;
+  y: number;
+}
+
 export interface CvMat extends CvDeletable {
   rows: number;
   cols: number;
@@ -63,6 +68,7 @@ export interface CvModule {
   CV_8UC4: number;
   CV_32F: number;
   CV_64F: number;
+  CV_32SC2: number;
   CV_32FC2: number;
   COLOR_RGBA2RGB: number;
   COLOR_RGB2RGBA: number;
@@ -70,6 +76,7 @@ export interface CvModule {
   COLOR_GRAY2RGBA: number;
   COLOR_RGB2Lab: number;
   COLOR_Lab2RGB: number;
+  COLOR_RGB2HSV: number;
   COLOR_RGB2GRAY: number;
   INTER_AREA: number;
   INTER_LINEAR: number;
@@ -97,13 +104,21 @@ export interface CvModule {
   };
   MatVector: new () => CvMatVector;
   Size: new (w: number, h: number) => CvSize;
+  Point: new (x: number, y: number) => CvPoint;
   Rect: new (x: number, y: number, w: number, h: number) => CvRect;
   Scalar: new (v0: number, v1?: number, v2?: number, v3?: number) => CvScalar;
   CLAHE: new (clipLimit?: number, tileGridSize?: CvSize) => CvCLAHE;
   createCLAHE?: (clipLimit?: number, tileGridSize?: CvSize) => CvCLAHE;
   matFromArray(rows: number, cols: number, type: number, array: number[]): CvMat;
   cvtColor(src: CvMat, dst: CvMat, code: number): void;
-  resize(src: CvMat, dst: CvMat, dsize: CvSize, fx?: number, fy?: number, interpolation?: number): void;
+  resize(
+    src: CvMat,
+    dst: CvMat,
+    dsize: CvSize,
+    fx?: number,
+    fy?: number,
+    interpolation?: number
+  ): void;
   GaussianBlur(src: CvMat, dst: CvMat, ksize: CvSize, sigmaX: number): void;
   medianBlur(src: CvMat, dst: CvMat, ksize: number): void;
   bilateralFilter(
@@ -123,9 +138,31 @@ export interface CvModule {
     delta?: number,
     borderType?: number
   ): void;
+  Sobel(
+    src: CvMat,
+    dst: CvMat,
+    ddepth: number,
+    dx: number,
+    dy: number,
+    ksize?: number
+  ): void;
+  magnitude(x: CvMat, y: CvMat, magnitude: CvMat): void;
   meanStdDev(src: CvMat, mean: CvMat, stddev: CvMat): void;
-  Canny(src: CvMat, dst: CvMat, threshold1: number, threshold2: number, apertureSize?: number, L2gradient?: boolean): void;
-  threshold(src: CvMat, dst: CvMat, thresh: number, maxval: number, type: number): number;
+  Canny(
+    src: CvMat,
+    dst: CvMat,
+    threshold1: number,
+    threshold2: number,
+    apertureSize?: number,
+    L2gradient?: boolean
+  ): void;
+  threshold(
+    src: CvMat,
+    dst: CvMat,
+    thresh: number,
+    maxval: number,
+    type: number
+  ): number;
   adaptiveThreshold(
     src: CvMat,
     dst: CvMat,
@@ -136,13 +173,37 @@ export interface CvModule {
     C: number
   ): void;
   getStructuringElement(shape: number, ksize: CvSize): CvMat;
-  morphologyEx(src: CvMat, dst: CvMat, op: number, kernel: CvMat): void;
+  morphologyEx(
+    src: CvMat,
+    dst: CvMat,
+    op: number,
+    kernel: CvMat,
+    anchor?: CvPoint,
+    iterations?: number
+  ): void;
   dilate(src: CvMat, dst: CvMat, kernel: CvMat): void;
-  findContours(image: CvMat, contours: CvMatVector, hierarchy: CvMat, mode: number, method: number): void;
+  findContours(
+    image: CvMat,
+    contours: CvMatVector,
+    hierarchy: CvMat,
+    mode: number,
+    method: number
+  ): void;
   contourArea(contour: CvMat, oriented?: boolean): number;
   arcLength(curve: CvMat, closed: boolean): number;
-  convexHull(points: CvMat, hull: CvMat, clockwise?: boolean, returnPoints?: boolean): void;
-  approxPolyDP(curve: CvMat, approxCurve: CvMat, epsilon: number, closed: boolean): void;
+  convexHull(
+    points: CvMat,
+    hull: CvMat,
+    clockwise?: boolean,
+    returnPoints?: boolean
+  ): void;
+  isContourConvex(contour: CvMat): boolean;
+  approxPolyDP(
+    curve: CvMat,
+    approxCurve: CvMat,
+    epsilon: number,
+    closed: boolean
+  ): void;
   minAreaRect(points: CvMat): CvRotatedRect;
   getPerspectiveTransform(src: CvMat, dst: CvMat): CvMat;
   warpPerspective(
@@ -155,24 +216,50 @@ export interface CvModule {
     borderValue?: CvScalar
   ): void;
   rotate(src: CvMat, dst: CvMat, rotateCode: number): void;
-  rectangle(img: CvMat, pt1: { x: number; y: number }, pt2: { x: number; y: number }, color: CvScalar, thickness?: number): void;
+  rectangle(
+    img: CvMat,
+    pt1: { x: number; y: number },
+    pt2: { x: number; y: number },
+    color: CvScalar,
+    thickness?: number
+  ): void;
   split(src: CvMat, mv: CvMatVector): void;
   merge(mv: CvMatVector, dst: CvMat): void;
-  divide(src1: CvMat, src2: CvMat, dst: CvMat, scale?: number, dtype?: number): void;
+  divide(
+    src1: CvMat,
+    src2: CvMat,
+    dst: CvMat,
+    scale?: number,
+    dtype?: number
+  ): void;
   max(src1: CvMat, src2: CvMat, dst: CvMat): void;
-  addWeighted(src1: CvMat, alpha: number, src2: CvMat, beta: number, gamma: number, dst: CvMat): void;
+  addWeighted(
+    src1: CvMat,
+    alpha: number,
+    src2: CvMat,
+    beta: number,
+    gamma: number,
+    dst: CvMat
+  ): void;
 }
 
 /**
  * Engineering Rule 3 (OpenCV Memory Management):
  * Tracks every allocated cv.Mat / cv.MatVector / cv.CLAHE inside one operation and
  * guarantees .delete() on all of them (reverse allocation order) in a finally block.
+ * Also tracks live active handle count for automated zero-leak verification.
  */
 export class MatScope {
+  private static _liveCount = 0;
   private readonly items: CvDeletable[] = [];
+
+  static get liveCount(): number {
+    return MatScope._liveCount;
+  }
 
   track<T extends CvDeletable>(obj: T): T {
     this.items.push(obj);
+    MatScope._liveCount += 1;
     return obj;
   }
 
@@ -183,6 +270,7 @@ export class MatScope {
       } catch {
         // already deleted
       }
+      MatScope._liveCount = Math.max(0, MatScope._liveCount - 1);
     }
     this.items.length = 0;
   }
@@ -202,11 +290,13 @@ export function resizeToLongEdge(
   cv.resize(
     src,
     dst,
-    new cv.Size(Math.max(16, Math.round(src.cols * scale)), Math.max(16, Math.round(src.rows * scale))),
+    new cv.Size(
+      Math.max(16, Math.round(src.cols * scale)),
+      Math.max(16, Math.round(src.rows * scale))
+    ),
     0,
     0,
     cv.INTER_AREA
   );
   return dst;
 }
-

@@ -9,8 +9,10 @@ import * as ort from 'onnxruntime-web/wasm';
 import { PDFDocument, degrees, rgb } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { Document, ImageRun, Packer, Paragraph, TextRun } from 'docx';
+import { MatScope } from '../src/workers/vision/cvTypes.ts';
 import { OpenCvDocDetector } from '../src/workers/vision/OpenCvDocDetector.ts';
 import { OnnxDocDetector, probabilityMap } from '../src/workers/vision/OnnxDocDetector.ts';
+import { recoverQuadFromPolygon } from '../src/workers/vision/quadRecovery.ts';
 import { computeLaplacianSharpness } from '../src/workers/vision/sharpness.ts';
 import { QuadEmaSmoother } from '../src/utils/quadSmoother.ts';
 import { AutoCaptureController } from '../src/utils/autoCapture.ts';
@@ -594,6 +596,135 @@ async function verifyModernStudioUxAndPerfGuardrails() {
   console.log('  PASS: Light/Dark dot-grid, dnd-kit sortable, multi-select, Sonner Undo, QuickLook, 360px IntersectionObserver thumbnails & 120ms/rAF debounce verified.');
 }
 
+async function verifyMultiStrategyAccuracyRecoveryAndZeroLeaks(cv) {
+  console.log('\n[11/11] Verifying Multi-Strategy Detection (Lab-CLAHE + HSV-S + 5x5x3 Close), Finger-Occluded Recovery, Transferables & Zero Mat Leaks...');
+  const detector = new OpenCvDocDetector(cv);
+
+  // Test A: Isoluminant Warm Wooden Desk (white paper vs tan-orange desk of similar brightness -> HSV Saturation excels!)
+  const W = 480;
+  const H = 640;
+  const expectedPx = [
+    [78, 84],
+    [402, 102],
+    [414, 548],
+    [66, 530],
+  ];
+  const expectedNorm = expectedPx.map(([x, y]) => ({ x: x / W, y: y / H }));
+  const hsvMat = new cv.Mat(H, W, cv.CV_8UC4);
+  function pointInPoly(x, y, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [xi, yi] = poly[i];
+      const [xj, yj] = poly[j];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = (y * W + x) * 4;
+      const inDoc = pointInPoly(x, y, expectedPx);
+      // Draw crisp dark table borders & text inside white paper (must be erased by 5x5x3 MORPH_CLOSE!)
+      const isTableLine =
+        inDoc &&
+        x > 110 &&
+        x < 370 &&
+        y > 160 &&
+        y < 470 &&
+        (y % 48 < 3 || x % 85 < 3);
+      if (inDoc) {
+        // Slight cast shadow gradient across the paper
+        const shadow = Math.round(28 * (x / W));
+        const c = isTableLine ? 35 : 220 - shadow;
+        hsvMat.data[idx] = c;
+        hsvMat.data[idx + 1] = c;
+        hsvMat.data[idx + 2] = c;
+        hsvMat.data[idx + 3] = 255;
+      } else {
+        // Warm wooden desk with near-identical luminance to paper, high color saturation!
+        hsvMat.data[idx] = 228;
+        hsvMat.data[idx + 1] = 178;
+        hsvMat.data[idx + 2] = 92;
+        hsvMat.data[idx + 3] = 255;
+      }
+    }
+  }
+
+  try {
+    const detHsv = detector.detect(hsvMat, { workLongEdge: 420 });
+    assert.ok(detHsv !== null, 'Multi-strategy detector failed on isoluminant wooden desk with table lines');
+    const hsvErr = maxCornerDelta(detHsv.corners, expectedNorm);
+    assert.ok(hsvErr < 0.035, `Isoluminant desk corner error too high: ${(hsvErr * 100).toFixed(2)}%`);
+    assert.ok(detHsv.edgeGradientStrength > 0.25, 'Border gradient strength unexpectedly low');
+
+    // Test B: Finger-Occluded Corner Recovery (5-vertex pentagon -> mathematically reconstructs 4th corner!)
+    // Clip bottom-right corner (414, 548) diagonally into 2 points (350, 544) & (412, 480)
+    const clippedPoly = [
+      { x: 78, y: 84 },
+      { x: 402, y: 102 },
+      { x: 412, y: 480 },
+      { x: 350, y: 544 },
+      { x: 66, y: 530 },
+    ];
+    const recovered = recoverQuadFromPolygon(clippedPoly, W, H);
+    assert.ok(recovered !== null, 'recoverQuadFromPolygon returned null on 5-vertex occluded hull');
+    const recErr = maxCornerDelta(recovered, expectedNorm);
+    assert.ok(recErr < 0.015, `Occluded corner recovery error too large: ${(recErr * 100).toFixed(2)}%`);
+
+    // Test C: Full image with dark finger occluding bottom-right corner
+    const occludedMat = makeSkewedDocumentMat(cv, W, H, expectedPx);
+    try {
+      // Paint a circular finger covering the bottom-right corner (414, 548)
+      for (let y = 475; y < 580; y++) {
+        for (let x = 345; x < 455; x++) {
+          if (Math.hypot(x - 414, y - 548) <= 56) {
+            const idx = (y * W + x) * 4;
+            occludedMat.data[idx] = 34;
+            occludedMat.data[idx + 1] = 34;
+            occludedMat.data[idx + 2] = 34;
+            occludedMat.data[idx + 3] = 255;
+          }
+        }
+      }
+      const detOccluded = detector.detect(occludedMat, { workLongEdge: 420 });
+      assert.ok(detOccluded !== null, 'Detector failed on finger-occluded document');
+      const occErr = maxCornerDelta(detOccluded.corners, expectedNorm);
+      assert.ok(occErr < 0.04, `Finger-occluded image recovery error too high: ${(occErr * 100).toFixed(2)}%`);
+
+      // Test D: Zero cv.Mat memory leaks across all OpenCV operations
+      assert.equal(MatScope.liveCount, 0, `OpenCV cv.Mat leak detected! liveCount=${MatScope.liveCount}`);
+
+      // Test E: Adaptive EMA Lock-On behavior (locked alpha < normal alpha < fast alpha)
+      const ada = new QuadEmaSmoother({ alpha: 0.35, lockedAlpha: 0.14, fastAlpha: 0.62 });
+      ada.update(expectedNorm);
+      const slightMove = expectedNorm.map((p) => ({ x: p.x + 0.01, y: p.y }));
+      const lockedOut = ada.update(slightMove, { locked: true });
+      const lockedStep = maxCornerDelta(lockedOut, expectedNorm);
+      assert.ok(lockedStep < 0.002, `Lock-on smoothing should be magnetic (<0.002), got ${lockedStep}`);
+
+      // Test F: Transferable Objects IPC + 360px JPEG 0.75 thumbnail audit
+      const workerSrc = fs.readFileSync(path.join(root, 'src/workers/vision.worker.ts'), 'utf8');
+      assert.ok(workerSrc.includes('THUMBNAIL_JPEG_QUALITY = 0.75'), 'Missing 0.75 JPEG thumbnail quality');
+      assert.ok(workerSrc.includes('data.thumbnailImage.buffer'), 'Worker missing Transferable output buffers');
+      const clientSrc = fs.readFileSync(path.join(root, 'src/services/workers/visionClient.ts'), 'utf8');
+      assert.ok(clientSrc.includes('[image.buffer]') && clientSrc.includes('[originalImage.buffer]'), 'Client missing Transferable input buffers');
+
+      const cropSrc = fs.readFileSync(path.join(root, 'src/components/CropEnhanceEditor.tsx'), 'utf8');
+      assert.ok(cropSrc.includes('grid3x3Lines') && cropSrc.includes('LOUPE_ZOOM = 2.5') && cropSrc.includes('loupePositionClass'), 'Editor missing 3x3 grid or 2.5x finger-dodging loupe');
+
+      console.log(
+        `  PASS: Isoluminant desk err ${(hsvErr * 100).toFixed(2)}% (${detHsv.strategy}), 5-vertex math recovery err ${(recErr * 100).toFixed(2)}%, finger-occluded image err ${(occErr * 100).toFixed(2)}%, MatScope.liveCount=0, Transferables & 2.5x loupe verified.`
+      );
+    } finally {
+      occludedMat.delete();
+    }
+  } finally {
+    hsvMat.delete();
+  }
+}
+
 async function main() {
   const cv = await loadRealOpenCv();
   await verifyDistAndPwaAssets();
@@ -606,7 +737,8 @@ async function main() {
   await verifyStage2OnnxDocDetectorAndFallback(cv);
   await verifyStage2EmaAndAutoCapture();
   await verifyModernStudioUxAndPerfGuardrails();
-  console.log('\nALL 10 VERIFICATION SUITES PASSED SUCCESSFULLY.');
+  await verifyMultiStrategyAccuracyRecoveryAndZeroLeaks(cv);
+  console.log('\nALL 11 VERIFICATION SUITES PASSED SUCCESSFULLY.');
 }
 
 main().catch((err) => {

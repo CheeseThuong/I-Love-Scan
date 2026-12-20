@@ -3,6 +3,7 @@ import type { Point2D, QuadPoints } from '../../types/scanner';
 import { clampQuad, cornerAnglesDeg, orderQuadPoints, quadArea } from '../../utils/geometry.ts';
 import { MatScope, type CvMat, type CvModule } from './cvTypes.ts';
 import { rotatedRectToQuad } from './OpenCvDocDetector.ts';
+import { recoverQuadFromPolygon } from './quadRecovery.ts';
 
 export type OnnxOutputKind = 'segmentation' | 'corner-heatmap';
 
@@ -309,15 +310,40 @@ export class OnnxDocDetector {
       cv.convexHull(contour, hull, false, true);
       const peri = cv.arcLength(hull, true);
 
+      // Standardized ONNX Segmentation Post-Processing:
+      // Fit the 4 longest edges of the mask's convex hull and compute their 4 mathematical
+      // line intersections so rounded/soft segmentation masks yield razor-sharp corners!
       let quad: QuadPoints | null = null;
-      for (const eps of [0.01, 0.02, 0.03, 0.045, 0.06, 0.08, 0.1]) {
-        const approx = scope.track(new cv.Mat());
-        cv.approxPolyDP(hull, approx, eps * peri, true);
-        if (approx.rows === 4) {
-          quad = pointsToQuad(approx.data32S, approx.rows, W, H);
-          break;
+      const fineApprox = scope.track(new cv.Mat());
+      cv.approxPolyDP(hull, fineApprox, 0.008 * peri, true);
+      if (fineApprox.rows >= 4) {
+        const polyPx: Point2D[] = [];
+        for (let i = 0; i < fineApprox.rows; i++) {
+          polyPx.push({
+            x: fineApprox.data32S[i * 2] + 0.5,
+            y: fineApprox.data32S[i * 2 + 1] + 0.5,
+          });
         }
-        if (approx.rows < 4) break;
+        const fitted = recoverQuadFromPolygon(polyPx, W, H);
+        if (fitted && isPlausible(fitted)) {
+          quad = fitted;
+        }
+      }
+
+      // Secondary fallback: multi-epsilon approxPolyDP -> extreme hull points -> minAreaRect
+      if (!quad) {
+        for (const eps of [0.015, 0.025, 0.04, 0.06, 0.085]) {
+          const approx = scope.track(new cv.Mat());
+          cv.approxPolyDP(hull, approx, eps * peri, true);
+          if (approx.rows === 4) {
+            const candidate = pointsToQuad(approx.data32S, approx.rows, W, H);
+            if (isPlausible(candidate)) {
+              quad = candidate;
+              break;
+            }
+          }
+          if (approx.rows < 4) break;
+        }
       }
       if (!quad || !isPlausible(quad)) {
         quad = extremePointsQuad(hull.data32S, hull.rows, W, H);
