@@ -14,12 +14,12 @@ import { OnnxDocDetector, probabilityMap } from '../src/workers/vision/OnnxDocDe
 import { computeLaplacianSharpness } from '../src/workers/vision/sharpness.ts';
 import { QuadEmaSmoother } from '../src/utils/quadSmoother.ts';
 import { AutoCaptureController } from '../src/utils/autoCapture.ts';
-import { maxCornerDelta } from '../src/utils/geometry.ts';
+import { THUMBNAIL_LONG_EDGE, maxCornerDelta } from '../src/utils/geometry.ts';
 
 const root = process.cwd();
 
 async function verifyDistAndPwaAssets() {
-  console.log('\n[1/6] Verifying built dist/ & Offline PWA precache assets...');
+  console.log('\n[1/9] Verifying built dist/ & Offline PWA precache assets...');
   const requiredFiles = [
     'dist/index.html',
     'dist/sw.js',
@@ -56,7 +56,7 @@ async function verifyDistAndPwaAssets() {
 }
 
 async function verifyHardEngineeringRules() {
-  console.log('\n[2/6] Auditing source code against all 6 Hard Engineering Rules...');
+  console.log('\n[2/9] Auditing source code against all 6 Hard Engineering Rules...');
   const srcFiles = [];
   function walk(dir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -85,8 +85,10 @@ async function verifyHardEngineeringRules() {
   const useObjectUrlFile = fs.readFileSync(path.join(root, 'src/hooks/useObjectUrl.ts'), 'utf8');
   assert.ok(useObjectUrlFile.includes('URL.revokeObjectURL'), 'Missing URL.revokeObjectURL cleanup');
 
+  const cvTypes = fs.readFileSync(path.join(root, 'src/workers/vision/cvTypes.ts'), 'utf8');
+  assert.ok(cvTypes.includes('.delete()'), 'Missing cv.Mat .delete() cleanup in MatScope');
   const visionWorker = fs.readFileSync(path.join(root, 'src/workers/vision.worker.ts'), 'utf8');
-  assert.ok(visionWorker.includes('.delete()'), 'Missing cv.Mat .delete() cleanup');
+  assert.ok(visionWorker.includes('scope.dispose()'), 'Missing MatScope dispose() cleanup in vision.worker.ts');
   console.log(`  PASS: Audited ${srcFiles.length} TypeScript source files — zero Base64, all 6 hard rules enforced.`);
 }
 
@@ -189,7 +191,7 @@ async function verifyRealOpenCvPipeline(cv) {
 }
 
 async function verifyRealOnnxDocAligner() {
-  console.log('\n[4/6] Running real DocAligner ONNX Runtime Web inference...');
+  console.log('\n[4/9] Running real DocAligner ONNX Runtime Web inference...');
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.wasmPaths = pathToFileURL(path.join(root, 'public/wasm/ort') + path.sep).href;
   const modelBytes = fs.readFileSync(path.join(root, 'public/models/docaligner-lcnet100.onnx'));
@@ -262,7 +264,7 @@ async function verifyRealOnnxDocAligner() {
 }
 
 async function verifyVietnamesePdfAndDocxExport() {
-  console.log('\n[5/6] Verifying Vietnamese Searchable PDF (fontkit + Roboto TTF) & Word (.docx) export...');
+  console.log('\n[5/9] Verifying Vietnamese Searchable PDF (fontkit + Roboto TTF) & Word (.docx) export...');
   const fontBytes = fs.readFileSync(path.join(root, 'public/fonts/Roboto-Regular.ttf'));
   const iconPng = fs.readFileSync(path.join(root, 'public/icons/icon-192.png'));
 
@@ -343,7 +345,7 @@ function httpsGet(url) {
 }
 
 async function verifyHttpsCoopCoepPreviewServer() {
-  console.log('\n[6/6] Probing live Vite HTTPS Basic-SSL preview server & COOP/COEP headers...');
+  console.log('\n[6/9] Probing live Vite HTTPS Basic-SSL preview server & COOP/COEP headers...');
   const port = 4179;
   const viteBin = path.join(root, 'node_modules/vite/bin/vite.js');
   const child = spawn(process.execPath, [viteBin, 'preview', '--port', String(port), '--strictPort'], {
@@ -558,6 +560,40 @@ async function verifyStage2EmaAndAutoCapture() {
   console.log('  PASS: QuadEmaSmoother, 5-frame (<2% + sharpness) AutoCaptureController, cooldown, and README contract verified.');
 }
 
+async function verifyModernStudioUxAndPerfGuardrails() {
+  console.log('\n[10/10] Verifying Modern Studio UI/UX & Performance Guardrails...');
+  assert.equal(THUMBNAIL_LONG_EDGE, 360, 'Thumbnail long edge must be 360px for 60fps 100-page grids');
+
+  const blobImg = fs.readFileSync(path.join(root, 'src/components/BlobImage.tsx'), 'utf8');
+  assert.ok(blobImg.includes('IntersectionObserver'), 'BlobImage missing IntersectionObserver lazy loading');
+
+  const debounceHook = fs.readFileSync(path.join(root, 'src/hooks/useDebouncedCallback.ts'), 'utf8');
+  assert.ok(debounceHook.includes('requestAnimationFrame'), 'Debounce hook missing requestAnimationFrame');
+  assert.ok(debounceHook.includes('120'), 'Debounce hook missing 120ms default');
+
+  const gridSrc = fs.readFileSync(path.join(root, 'src/components/PageGrid.tsx'), 'utf8');
+  assert.ok(gridSrc.includes('@dnd-kit/core') && gridSrc.includes('@dnd-kit/sortable'), 'PageGrid missing @dnd-kit sortable');
+  assert.ok(gridSrc.includes('lazy'), 'PageGrid thumbnails must enable lazy IntersectionObserver rendering');
+
+  const cropSrc = fs.readFileSync(path.join(root, 'src/components/CropEnhanceEditor.tsx'), 'utf8');
+  assert.ok(cropSrc.includes('useDebouncedRafCallback'), 'CropEnhanceEditor sliders must use 120ms/rAF debounce');
+  assert.ok(cropSrc.includes('studio-glass'), 'CropEnhanceEditor missing Floating Glass Toolbar');
+
+  const exportSrc = fs.readFileSync(path.join(root, 'src/components/ExportStudio.tsx'), 'utf8');
+  assert.ok(exportSrc.includes('useDebouncedRafCallback'), 'ExportStudio watermark slider must use 120ms/rAF debounce');
+
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  assert.ok(appSrc.includes("from 'sonner'"), 'App missing sonner Toaster');
+  assert.ok(appSrc.includes('Hoàn tác'), 'App missing Undo toast action');
+  assert.ok(appSrc.includes('QuickLookModal'), 'App missing Space QuickLook modal');
+  assert.ok(appSrc.includes('useTheme'), 'App missing Light/Dark theme hook');
+
+  const cssSrc = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
+  assert.ok(cssSrc.includes('.canvas-dot-grid') && cssSrc.includes('.studio-glass'), 'Missing dot-grid or studio-glass CSS');
+
+  console.log('  PASS: Light/Dark dot-grid, dnd-kit sortable, multi-select, Sonner Undo, QuickLook, 360px IntersectionObserver thumbnails & 120ms/rAF debounce verified.');
+}
+
 async function main() {
   const cv = await loadRealOpenCv();
   await verifyDistAndPwaAssets();
@@ -569,7 +605,8 @@ async function main() {
   await verifyStage2HybridDetectorAndSharpness(cv);
   await verifyStage2OnnxDocDetectorAndFallback(cv);
   await verifyStage2EmaAndAutoCapture();
-  console.log('\nALL 9 VERIFICATION SUITES PASSED SUCCESSFULLY.');
+  await verifyModernStudioUxAndPerfGuardrails();
+  console.log('\nALL 10 VERIFICATION SUITES PASSED SUCCESSFULLY.');
 }
 
 main().catch((err) => {

@@ -589,20 +589,20 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         </button>
 
         {/* Live AI Telemetry & Sharpness Pill */}
-        <div className="flex flex-wrap items-center justify-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-center gap-1.5 tabular-nums">
           <span
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold backdrop-blur-md ring-1 ${
               smoothedQuad
                 ? 'bg-emerald-500/20 text-emerald-200 ring-emerald-400/40'
-                : 'bg-white/10 text-slate-300 ring-white/15'
+                : 'bg-white/10 text-zinc-300 ring-white/15'
             }`}
           >
-            <Sparkles className="h-3 w-3 text-cyan-300" />
+            <Sparkles className="h-3 w-3 text-indigo-300" />
             <span>{detectorBadgeLabel}</span>
-            {liveFps > 0 && <span className="text-white/75">• {liveFps} FPS</span>}
+            {liveFps > 0 && <span className="text-white/75">· {liveFps} FPS</span>}
             {cameraRes && (
               <span className="hidden sm:inline text-white/60">
-                • {cameraRes.w}×{cameraRes.h}
+                · {cameraRes.w}×{cameraRes.h}
               </span>
             )}
           </span>
@@ -873,7 +873,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       </div>
 
       {/* Bottom Mode Switcher, Batch / CCCD Tray & Shutter Controls */}
-      <div className="pb-safe z-20 bg-slate-950/95 border-t border-slate-800/80 px-4 pt-2.5 pb-4 space-y-3">
+      <div className="pb-safe z-20 bg-zinc-950/95 border-t border-white/10 px-4 pt-2.5 pb-4 space-y-3">
         {/* Staged CCCD Front Preview (when waiting for Back side) */}
         {captureMode === 'cccd' && cccdFront && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-cyan-500/35 bg-cyan-950/35 px-3 py-2">
@@ -940,7 +940,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         )}
 
         {/* Capture Mode Selector: Single / Batch / 2-Side CCCD */}
-        <div className="mx-auto flex max-w-md items-center gap-1 rounded-2xl bg-slate-900 p-1 ring-1 ring-slate-800">
+        <div className="mx-auto flex max-w-md items-center gap-1 rounded-2xl bg-zinc-900 p-1 ring-1 ring-white/10">
           {MODE_OPTIONS.map((opt) => {
             const Icon = opt.icon;
             const active = captureMode === opt.id;
@@ -952,7 +952,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                 className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
                   active
                     ? 'bg-indigo-600 text-white shadow'
-                    : 'text-slate-400 hover:text-slate-200'
+                    : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />

@@ -119,22 +119,65 @@ export async function updatePage(
   });
 }
 
-export async function deletePage(pageId: string): Promise<void> {
-  const existing = await scannerDb.pages.get(pageId);
-  if (!existing) return;
+export async function deletePage(pageId: string): Promise<ScannerPage | null> {
+  const deleted = await deletePages([pageId]);
+  return deleted[0] ?? null;
+}
+
+export async function deletePages(pageIds: string[]): Promise<ScannerPage[]> {
+  if (pageIds.length === 0) return [];
+  const existingPages = (await scannerDb.pages.bulkGet(pageIds)).filter(
+    (p): p is ScannerPage => Boolean(p)
+  );
+  if (existingPages.length === 0) return [];
+
+  const affectedDocIds = [...new Set(existingPages.map((p) => p.documentId))];
 
   await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
-    await scannerDb.pages.delete(pageId);
-    const remaining = await scannerDb.pages
-      .where('documentId')
-      .equals(existing.documentId)
-      .sortBy('order');
-    await Promise.all(
-      remaining.map((p, idx) =>
-        p.order !== idx ? scannerDb.pages.update(p.id, { order: idx }) : Promise.resolve()
-      )
-    );
-    await scannerDb.documents.update(existing.documentId, { updatedAt: Date.now() });
+    await scannerDb.pages.bulkDelete(existingPages.map((p) => p.id));
+    const now = Date.now();
+    for (const docId of affectedDocIds) {
+      const remaining = await scannerDb.pages
+        .where('documentId')
+        .equals(docId)
+        .sortBy('order');
+      await Promise.all(
+        remaining.map((p, idx) =>
+          p.order !== idx ? scannerDb.pages.update(p.id, { order: idx }) : Promise.resolve()
+        )
+      );
+      await scannerDb.documents.update(docId, { updatedAt: now });
+    }
+  });
+
+  return existingPages;
+}
+
+export async function restorePages(pagesToRestore: ScannerPage[]): Promise<void> {
+  if (pagesToRestore.length === 0) return;
+  for (const page of pagesToRestore) {
+    assertBlobOnly(page.originalBlob, 'restore.originalBlob');
+    assertBlobOnly(page.processedBlob, 'restore.processedBlob');
+    assertBlobOnly(page.thumbnailBlob, 'restore.thumbnailBlob');
+  }
+
+  const affectedDocIds = [...new Set(pagesToRestore.map((p) => p.documentId))];
+  const now = Date.now();
+
+  await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
+    await scannerDb.pages.bulkPut(pagesToRestore);
+    for (const docId of affectedDocIds) {
+      const allPages = await scannerDb.pages
+        .where('documentId')
+        .equals(docId)
+        .sortBy('order');
+      await Promise.all(
+        allPages.map((p, idx) =>
+          p.order !== idx ? scannerDb.pages.update(p.id, { order: idx }) : Promise.resolve()
+        )
+      );
+      await scannerDb.documents.update(docId, { updatedAt: now });
+    }
   });
 }
 

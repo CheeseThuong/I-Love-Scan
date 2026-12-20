@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Contrast,
   Crop,
   Eye,
@@ -12,6 +16,8 @@ import {
   Sparkles,
   Sun,
   Wand2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   DetectionMethod,
@@ -21,17 +27,18 @@ import type {
   RotationAngle,
   ScannerPage,
 } from '../types/scanner';
+import { useDebouncedRafCallback } from '../hooks/useDebouncedCallback';
 import { useObjectUrl } from '../hooks/useObjectUrl';
 import { visionClient } from '../services/workers/visionClient';
 import { DEFAULT_FULL_FRAME_QUAD, clamp01, clampQuad } from '../utils/geometry';
 import { BlobImage } from './BlobImage';
 
 const FILTERS: Array<{ id: FilterMode; label: string; desc: string }> = [
-  { id: 'magic-color', label: 'Magic Color', desc: 'Tẩy bóng & làm sáng giấy' },
-  { id: 'document-bw', label: 'Văn bản B&W', desc: 'Đen trắng sắc nét' },
-  { id: 'grayscale', label: 'Thang xám', desc: 'Tăng tương phản CLAHE' },
-  { id: 'sharpen', label: 'Làm nét', desc: 'Unsharp Mask chữ in' },
-  { id: 'original', label: 'Ảnh gốc', desc: 'Giữ màu nguyên bản' },
+  { id: 'magic-color', label: 'Magic Color', desc: 'Tẩy bóng & làm sáng nền giấy' },
+  { id: 'document-bw', label: 'Văn bản B&W', desc: 'Đen trắng độ tương phản cao' },
+  { id: 'grayscale', label: 'Thang xám', desc: 'Cân bằng sáng CLAHE' },
+  { id: 'sharpen', label: 'Làm nét', desc: 'Tăng sắc nét chữ in' },
+  { id: 'original', label: 'Ảnh gốc', desc: 'Giữ nguyên màu bản chụp' },
 ];
 
 interface CropEnhanceEditorProps {
@@ -55,12 +62,13 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   onSavePage,
   onNavigatePage,
 }) => {
-  const [mode, setMode] = useState<'enhance' | 'crop'>('crop');
+  const [mode, setMode] = useState<'enhance' | 'crop'>('enhance');
   const [corners, setCorners] = useState<QuadPoints>(page.corners);
   const [filter, setFilter] = useState<FilterMode>(page.filter);
   const [brightness, setBrightness] = useState<number>(page.brightness);
   const [contrast, setContrast] = useState<number>(page.contrast);
   const [rotation, setRotation] = useState<RotationAngle>(page.rotation);
+  const [zoom, setZoom] = useState<number>(1);
   const [detectionMethod, setDetectionMethod] = useState<DetectionMethod>(
     page.detectionMethod
   );
@@ -74,16 +82,18 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   const [showOriginalCompare, setShowOriginalCompare] = useState(false);
   const [dragTarget, setDragTarget] = useState<DragTarget | null>(null);
   const [loupePoint, setLoupePoint] = useState<Point2D | null>(null);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const imgBoxRef = useRef<HTMLDivElement | null>(null);
   const originalImgRef = useRef<HTMLImageElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const warpSeqRef = useRef(0);
 
-  // Manage original ObjectURL strictly via hook (revokes on change/unmount)
-  const originalUrl = useObjectUrl(page.originalBlob);
+  // Strict ObjectURL lifecycle for original image when cropping/comparing
+  const originalUrl = useObjectUrl(mode === 'crop' ? page.originalBlob : null);
 
-  // Sync local editor controls when switching active page
+  // Sync editor state when active page switches
   useEffect(() => {
     setCorners(page.corners);
     setFilter(page.filter);
@@ -92,11 +102,12 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     setRotation(page.rotation);
     setDetectionMethod(page.detectionMethod);
     setDetectionConfidence(page.detectionConfidence);
+    setZoom(1);
     setErrorMsg(null);
     setShowOriginalCompare(false);
   }, [page.id]);
 
-  // Draw live zoomed pixel loupe while dragging a corner
+  // Precision magnifier loupe while dragging a corner
   useEffect(() => {
     if (!loupePoint || !loupeCanvasRef.current || !originalImgRef.current) return;
     const img = originalImgRef.current;
@@ -107,13 +118,13 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     if (!ctx) return;
 
     const size = canvas.width;
-    const zoom = 2.6;
-    const srcSpan = Math.min(img.naturalWidth, img.naturalHeight) / (zoom * 4);
+    const zoomFactor = 2.6;
+    const srcSpan = Math.min(img.naturalWidth, img.naturalHeight) / (zoomFactor * 4);
     const cx = loupePoint.x * img.naturalWidth;
     const cy = loupePoint.y * img.naturalHeight;
 
     ctx.clearRect(0, 0, size, size);
-    ctx.fillStyle = '#020617';
+    ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, size, size);
     ctx.drawImage(
       img,
@@ -127,8 +138,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
       size
     );
 
-    // Crosshair
-    ctx.strokeStyle = '#22d3ee';
+    ctx.strokeStyle = '#4f46e5';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(size / 2, 12);
@@ -152,6 +162,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
       detectionMethod?: DetectionMethod;
       detectionConfidence?: number;
     }) => {
+      const seq = ++warpSeqRef.current;
       const nextCorners = overrides?.corners ?? corners;
       const nextFilter = overrides?.filter ?? filter;
       const nextBrightness = overrides?.brightness ?? brightness;
@@ -170,6 +181,9 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
           rotation: nextRotation,
         });
 
+        // Ignore stale out-of-order responses from rapid slider drags
+        if (seq !== warpSeqRef.current) return;
+
         setProcessMs(result.durationMs);
         await onSavePage(page.id, {
           corners: nextCorners,
@@ -185,9 +199,13 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
           height: result.height,
         });
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Lỗi xử lý ảnh trong OpenCV Worker.');
+        if (seq === warpSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Lỗi xử lý ảnh trong Vision Worker.');
+        }
       } finally {
-        setIsProcessing(false);
+        if (seq === warpSeqRef.current) {
+          setIsProcessing(false);
+        }
       }
     },
     [
@@ -203,6 +221,27 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
       onSavePage,
     ]
   );
+
+  // Performance Guardrail: 120ms debounce + rAF before sending slider changes to Vision Worker
+  const debouncedToneApply = useDebouncedRafCallback(
+    (nextBrightness: number, nextContrast: number) => {
+      void applyWarpAndEnhance({
+        brightness: nextBrightness,
+        contrast: nextContrast,
+      });
+    },
+    120
+  );
+
+  const handleBrightnessChange = (val: number) => {
+    setBrightness(val);
+    debouncedToneApply.trigger(val, contrast);
+  };
+
+  const handleContrastChange = (val: number) => {
+    setContrast(val);
+    debouncedToneApply.trigger(brightness, val);
+  };
 
   const handleAutoDetect = async () => {
     setIsDetecting(true);
@@ -294,7 +333,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   };
 
   const handleRotate = (delta: 90 | -90) => {
-    const nextRot = (((rotation + delta) % 360) + 360) % 360 as RotationAngle;
+    const nextRot = ((((rotation + delta) % 360) + 360) % 360) as RotationAngle;
     setRotation(nextRot);
     void applyWarpAndEnhance({ rotation: nextRot });
   };
@@ -311,86 +350,199 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
   });
 
-  return (
-    <div className="flex h-full flex-col lg:flex-row overflow-hidden">
-      {/* Main Canvas Stage */}
-      <div className="relative flex flex-1 flex-col overflow-hidden bg-slate-950">
-        {/* Stage Header Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/60 px-4 py-2">
-          <div className="flex items-center gap-1.5 rounded-xl bg-slate-950 p-1 ring-1 ring-slate-800">
-            <button
-              type="button"
-              onClick={() => setMode('crop')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                mode === 'crop'
-                  ? 'bg-indigo-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Crop className="h-3.5 w-3.5" />
-              Cắt 4 góc phối cảnh
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('enhance')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                mode === 'enhance'
-                  ? 'bg-indigo-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Wand2 className="h-3.5 w-3.5" />
-              Xem bản quét & Bộ lọc
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs text-slate-400">
-            <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-slate-800/90 px-2.5 py-1 text-[11px] text-cyan-300">
-              <Sparkles className="h-3 w-3" />
-              {detectionMethod === 'onnx+opencv'
-                ? 'ONNX AI + OpenCV'
-                : detectionMethod === 'onnx-seg'
-                  ? 'ONNX Segmentation'
-                  : detectionMethod === 'onnx'
-                    ? 'DocAligner ONNX'
-                    : detectionMethod === 'opencv'
-                      ? 'OpenCV Contours'
-                      : 'Toàn khung'}
-              {detectionConfidence > 0 && detectionMethod !== 'full-frame'
-                ? ` (${Math.round(detectionConfidence * 100)}%)`
-                : ''}
-              {detectMs !== null ? ` • ${detectMs}ms` : ''}
-            </span>
-
-            {totalPages > 1 && (
-              <div className="flex items-center gap-1 rounded-lg bg-slate-800/80 px-1.5 py-1">
-                <button
-                  type="button"
-                  disabled={pageNumber <= 1}
-                  onClick={() => onNavigatePage(-1)}
-                  className="px-1.5 text-slate-300 hover:text-white disabled:opacity-30"
-                >
-                  ‹
-                </button>
-                <span className="text-[11px] font-medium text-slate-200">
-                  {pageNumber}/{totalPages}
-                </span>
-                <button
-                  type="button"
-                  disabled={pageNumber >= totalPages}
-                  onClick={() => onNavigatePage(1)}
-                  className="px-1.5 text-slate-300 hover:text-white disabled:opacity-30"
-                >
-                  ›
-                </button>
-              </div>
-            )}
-          </div>
+  const renderInspectorControls = () => (
+    <div className="space-y-5">
+      {/* Perspective Controls */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+            Cắt phối cảnh
+          </h3>
+          {processMs !== null && (
+            <span className="text-[11px] text-zinc-400 tabular-nums">{processMs} ms</span>
+          )}
         </div>
 
-        {/* Viewport */}
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={isDetecting || isProcessing}
+            onClick={() => void handleAutoDetect()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            Tự dò góc
+          </button>
+          <button
+            type="button"
+            disabled={isProcessing}
+            onClick={() => {
+              handleResetFullFrame();
+              setMode('crop');
+            }}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 transition"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            Toàn khung
+          </button>
+        </div>
+
+        {mode === 'crop' && (
+          <button
+            type="button"
+            disabled={isProcessing}
+            onClick={async () => {
+              await applyWarpAndEnhance();
+              setMode('enhance');
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 transition"
+          >
+            <Check className="h-4 w-4" />
+            Áp dụng cắt 4 góc
+          </button>
+        )}
+      </div>
+
+      {/* Document Filters */}
+      <div className="space-y-2 border-t border-zinc-200/80 pt-4 dark:border-zinc-800">
+        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+          Bộ lọc văn bản
+        </h3>
+        <div className="grid grid-cols-2 lg:grid-cols-1 gap-1.5">
+          {FILTERS.map((item) => {
+            const active = filter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={isProcessing}
+                onClick={() => handleSelectFilter(item.id)}
+                className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left transition ${
+                  active
+                    ? 'border-indigo-600 bg-indigo-600/[0.06] text-indigo-700 dark:border-indigo-500 dark:bg-indigo-500/15 dark:text-indigo-200'
+                    : 'border-zinc-200/80 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold">{item.label}</div>
+                  <div className="truncate text-[10px] text-zinc-500 dark:text-zinc-400">
+                    {item.desc}
+                  </div>
+                </div>
+                {active && (
+                  <Check className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Tone Sliders (120ms debounced + rAF) */}
+      <div className="space-y-3 border-t border-zinc-200/80 pt-4 dark:border-zinc-800">
+        <div className="flex items-center justify-between">
+          <h3 className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+            <Sliders className="h-3.5 w-3.5" />
+            Ánh sáng & Tương phản
+          </h3>
+          {(brightness !== 0 || contrast !== 0) && (
+            <button
+              type="button"
+              onClick={() => {
+                debouncedToneApply.cancel();
+                setBrightness(0);
+                setContrast(0);
+                void applyWarpAndEnhance({ brightness: 0, contrast: 0 });
+              }}
+              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400"
+            >
+              Đặt lại
+            </button>
+          )}
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Sun className="h-3.5 w-3.5 text-zinc-400" />
+              Độ sáng
+            </span>
+            <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+              {brightness > 0 ? `+${brightness}` : brightness}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={-50}
+            max={50}
+            value={brightness}
+            onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+            className="w-full accent-indigo-600"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Contrast className="h-3.5 w-3.5 text-zinc-400" />
+              Độ tương phản
+            </span>
+            <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+              {contrast > 0 ? `+${contrast}` : contrast}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={-50}
+            max={50}
+            value={contrast}
+            onChange={(e) => handleContrastChange(Number(e.target.value))}
+            className="w-full accent-indigo-600"
+          />
+        </div>
+      </div>
+
+      {/* Document Info Summary */}
+      <div className="border-t border-zinc-200/80 pt-3.5 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400 space-y-1 tabular-nums">
+        <div className="flex justify-between">
+          <span>Kích thước đầu ra</span>
+          <span className="font-medium text-zinc-800 dark:text-zinc-200">
+            {page.width} × {page.height} px
+          </span>
+        </div>
+        <div className="flex justify-between">
+          <span>Góc xoay</span>
+          <span className="font-medium text-zinc-800 dark:text-zinc-200">{rotation}°</span>
+        </div>
+        <div className="flex justify-between">
+          <span>Bộ dò 4 góc</span>
+          <span className="font-medium text-zinc-800 dark:text-zinc-200">
+            {detectionMethod === 'onnx+opencv'
+              ? 'ONNX + OpenCV'
+              : detectionMethod === 'onnx-seg'
+                ? 'ONNX Seg'
+                : detectionMethod === 'onnx'
+                  ? 'DocAligner ONNX'
+                  : detectionMethod === 'opencv'
+                    ? 'OpenCV'
+                    : 'Toàn khung'}
+            {detectionConfidence > 0 && detectionMethod !== 'full-frame'
+              ? ` (${Math.round(detectionConfidence * 100)}%)`
+              : ''}
+            {detectMs !== null ? ` · ${detectMs}ms` : ''}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="relative flex h-full flex-col lg:flex-row overflow-hidden">
+      {/* Full-Bleed Dot-Grid Document Canvas */}
+      <div className="canvas-dot-grid relative flex flex-1 flex-col overflow-hidden">
+        {/* Main Interactive Viewport */}
         <div
-          className="relative flex flex-1 items-center justify-center overflow-hidden p-4 select-none"
+          className="relative flex flex-1 items-center justify-center overflow-auto p-6 pb-24 select-none"
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
@@ -406,17 +558,16 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                   src={originalUrl}
                   alt="Ảnh gốc hiệu chỉnh 4 góc"
                   draggable={false}
-                  className="max-h-[calc(100vh-270px)] lg:max-h-[calc(100vh-170px)] max-w-full object-contain rounded-lg shadow-2xl select-none"
+                  className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
                 />
               )}
 
-              {/* Interactive SVG Perspective Quad Overlay */}
+              {/* Crisp Perspective Quad Overlay */}
               <svg
                 viewBox="0 0 100 100"
                 preserveAspectRatio="none"
                 className="pointer-events-none absolute inset-0 h-full w-full"
               >
-                {/* Dim exterior outside the selected document polygon */}
                 <defs>
                   <mask id="doc-crop-mask">
                     <rect x="0" y="0" width="100" height="100" fill="white" />
@@ -428,14 +579,14 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                   y="0"
                   width="100"
                   height="100"
-                  fill="rgba(2, 6, 23, 0.58)"
+                  fill="rgba(9, 9, 11, 0.52)"
                   mask="url(#doc-crop-mask)"
                 />
                 <polygon
                   points={polygonStr}
-                  fill="rgba(56, 189, 248, 0.08)"
-                  stroke="#38bdf8"
-                  strokeWidth="2.2"
+                  fill="rgba(79, 70, 229, 0.08)"
+                  stroke="#4f46e5"
+                  strokeWidth="2"
                   vectorEffect="non-scaling-stroke"
                 />
               </svg>
@@ -459,12 +610,12 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                       });
                     }
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 h-4 w-4 rounded-full bg-cyan-400/90 border-2 border-white shadow-md hover:scale-125 transition touch-none cursor-move"
+                  className="absolute -translate-x-1/2 -translate-y-1/2 h-3.5 w-3.5 rounded-full bg-white border-2 border-indigo-600 shadow hover:scale-125 transition touch-none cursor-move"
                   aria-label={`Kéo cạnh ${idx + 1}`}
                 />
               ))}
 
-              {/* 4 Draggable Corner Handles */}
+              {/* 4 Corner Handles */}
               {corners.map((corner, idx) => {
                 const labels = ['TL', 'TR', 'BR', 'BL'];
                 return (
@@ -478,7 +629,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                       setDragTarget({ kind: 'corner', index: idx });
                       setLoupePoint(corner);
                     }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-[9px] font-bold text-white border-2 border-white shadow-lg shadow-black/70 hover:scale-110 active:scale-125 transition touch-none cursor-grab active:cursor-grabbing"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-[9px] font-semibold text-white border-2 border-white shadow-md hover:scale-110 active:scale-125 transition touch-none cursor-grab active:cursor-grabbing"
                     aria-label={`Kéo góc ${labels[idx]}`}
                   >
                     {labels[idx]}
@@ -486,226 +637,215 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                 );
               })}
 
-              {/* Precision Magnifier Loupe during corner drag */}
+              {/* Precision Magnifier Loupe */}
               {loupePoint && (
-                <div className="pointer-events-none fixed left-6 top-20 z-30 overflow-hidden rounded-full border-2 border-cyan-400 bg-slate-950 shadow-2xl">
+                <div className="pointer-events-none fixed left-6 top-20 z-30 overflow-hidden rounded-full border-2 border-indigo-600 bg-zinc-950 shadow-xl">
                   <canvas ref={loupeCanvasRef} width={128} height={128} className="block" />
                 </div>
               )}
             </div>
           ) : (
-            <div className="relative flex max-h-full max-w-full items-center justify-center">
+            <div
+              style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
+              className="transition-transform duration-150"
+            >
               <BlobImage
                 blob={showOriginalCompare ? page.originalBlob : page.processedBlob}
                 alt={showOriginalCompare ? 'Ảnh gốc' : 'Bản quét đã xử lý'}
-                className="max-h-[calc(100vh-270px)] lg:max-h-[calc(100vh-170px)] max-w-full rounded-lg object-contain shadow-2xl ring-1 ring-slate-800"
+                className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
-              <button
-                type="button"
-                onPointerDown={() => setShowOriginalCompare(true)}
-                onPointerUp={() => setShowOriginalCompare(false)}
-                onPointerLeave={() => setShowOriginalCompare(false)}
-                onClick={() => setShowOriginalCompare((v) => !v)}
-                className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-xl bg-slate-950/85 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-white/15 backdrop-blur-md hover:bg-slate-900"
-              >
-                <Eye className="h-3.5 w-3.5 text-cyan-400" />
-                {showOriginalCompare ? 'Đang xem ảnh gốc' : 'So sánh ảnh gốc'}
-              </button>
             </div>
           )}
 
-          {/* Worker Busy Overlay */}
+          {/* Subtle Worker Busy Indicator Pill */}
           {(isProcessing || isDetecting) && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/55 backdrop-blur-[2px]">
-              <div className="flex items-center gap-3 rounded-2xl bg-slate-900 px-5 py-3.5 text-sm font-medium text-white shadow-2xl ring-1 ring-slate-700">
-                <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20">
+              <div className="studio-glass flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-zinc-800 dark:text-zinc-100">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
                 <span>
-                  {isDetecting
-                    ? 'Đang dò 4 góc bằng ONNX AI + OpenCV...'
-                    : 'Đang cắt phối cảnh & áp dụng bộ lọc OpenCV...'}
+                  {isDetecting ? 'Đang dò 4 góc AI...' : 'Đang xử lý OpenCV...'}
                 </span>
               </div>
             </div>
           )}
         </div>
 
-        {errorMsg && (
-          <div className="border-t border-rose-500/30 bg-rose-950/60 px-4 py-2 text-xs text-rose-200">
-            {errorMsg}
-          </div>
-        )}
-      </div>
+        {/* Floating Glass Pill Toolbar over Canvas */}
+        <div className="pointer-events-none absolute bottom-4 lg:bottom-5 inset-x-3 z-20 flex justify-center">
+          <div className="studio-glass pointer-events-auto flex flex-wrap items-center justify-center gap-1 p-1.5 text-xs">
+            {/* Mode Switch */}
+            <div className="flex items-center gap-0.5 rounded-xl bg-zinc-100/90 p-0.5 dark:bg-zinc-800/80">
+              <button
+                type="button"
+                onClick={() => setMode('crop')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition ${
+                  mode === 'crop'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                <Crop className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">4 góc</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('enhance')}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition ${
+                  mode === 'enhance'
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white'
+                }`}
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Bản quét</span>
+              </button>
+            </div>
 
-      {/* Right / Bottom Inspector Controls */}
-      <aside className="w-full lg:w-80 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-900/90 overflow-y-auto p-4 space-y-5">
-        {/* Perspective Actions */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Cắt phối cảnh (OpenCV + ONNX)
-            </h3>
-            {processMs !== null && (
-              <span className="text-[11px] text-slate-500">{processMs}ms</span>
-            )}
-          </div>
+            <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              disabled={isDetecting || isProcessing}
-              onClick={() => void handleAutoDetect()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-300 ring-1 ring-cyan-500/30 hover:bg-cyan-500/25 disabled:opacity-50 transition"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Tự dò 4 góc
-            </button>
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={handleResetFullFrame}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 ring-1 ring-slate-700 hover:bg-slate-700 transition"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-              Toàn khung
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={isProcessing}
-            onClick={async () => {
-              await applyWarpAndEnhance();
-              setMode('enhance');
-            }}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-50 transition"
-          >
-            <Check className="h-4 w-4" />
-            Cắt phối cảnh & Lưu kết quả
-          </button>
-        </div>
-
-        {/* Rotation */}
-        <div className="space-y-2 border-t border-slate-800 pt-4">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Xoay trang ({rotation}°)
-          </h3>
-          <div className="grid grid-cols-2 gap-2">
+            {/* Rotate Left / Right */}
             <button
               type="button"
               disabled={isProcessing}
               onClick={() => handleRotate(-90)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+              className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Xoay trái 90°"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Xoay trái 90°
+              <RotateCcw className="h-4 w-4" />
             </button>
             <button
               type="button"
               disabled={isProcessing}
               onClick={() => handleRotate(90)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800 py-2 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700"
+              className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Xoay phải 90° (R)"
             >
-              <RotateCw className="h-3.5 w-3.5" />
-              Xoay phải 90°
+              <RotateCw className="h-4 w-4" />
+            </button>
+
+            {/* Zoom Controls (Enhance Mode) */}
+            {mode === 'enhance' && (
+              <>
+                <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))
+                  }
+                  className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+                  title="Thu nhỏ"
+                >
+                  <ZoomOut className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(1)}
+                  className="min-w-[2.9rem] rounded-xl px-1.5 py-1 font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 tabular-nums transition"
+                  title="Vừa khung"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))
+                  }
+                  className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+                  title="Phóng to"
+                >
+                  <ZoomIn className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowOriginalCompare((v) => !v)}
+                  className={`rounded-xl p-1.5 transition ${
+                    showOriginalCompare
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
+                  }`}
+                  title="So sánh với ảnh gốc"
+                >
+                  <Eye className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
+            {/* Page Navigation */}
+            {totalPages > 1 && (
+              <>
+                <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
+                <div className="flex items-center gap-0.5 tabular-nums">
+                  <button
+                    type="button"
+                    disabled={pageNumber <= 1}
+                    onClick={() => onNavigatePage(-1)}
+                    className="rounded-xl p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
+                    aria-label="Trang trước"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <span className="px-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                    {pageNumber}/{totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pageNumber >= totalPages}
+                    onClick={() => onNavigatePage(1)}
+                    className="rounded-xl p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
+                    aria-label="Trang sau"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+              </>
+            )}
+
+            {/* Mobile Bottom Sheet Toggle */}
+            <button
+              type="button"
+              onClick={() => setMobileSheetOpen((v) => !v)}
+              className="lg:hidden ml-0.5 inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-2.5 py-1.5 font-medium text-white"
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              <span>Lọc</span>
+              {mobileSheetOpen ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5" />
+              )}
             </button>
           </div>
         </div>
 
-        {/* Filter Presets */}
-        <div className="space-y-2.5 border-t border-slate-800 pt-4">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Bộ lọc văn bản OpenCV
-          </h3>
-          <div className="grid grid-cols-2 lg:grid-cols-1 gap-1.5">
-            {FILTERS.map((item) => {
-              const active = filter === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  disabled={isProcessing}
-                  onClick={() => handleSelectFilter(item.id)}
-                  className={`flex items-center justify-between rounded-xl px-3 py-2 text-left transition ${
-                    active
-                      ? 'bg-indigo-600/20 text-white ring-1 ring-indigo-500'
-                      : 'bg-slate-800/60 text-slate-300 ring-1 ring-slate-800 hover:bg-slate-800'
-                  }`}
-                >
-                  <div>
-                    <div className="text-xs font-semibold">{item.label}</div>
-                    <div className="text-[10px] text-slate-400">{item.desc}</div>
-                  </div>
-                  {active && <Check className="h-4 w-4 text-indigo-400 shrink-0" />}
-                </button>
-              );
-            })}
+        {errorMsg && (
+          <div className="border-t border-rose-500/30 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:bg-rose-950/60 dark:text-rose-200">
+            {errorMsg}
           </div>
-        </div>
+        )}
+      </div>
 
-        {/* Fine Adjustments */}
-        <div className="space-y-3 border-t border-slate-800 pt-4">
-          <div className="flex items-center justify-between">
-            <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              <Sliders className="h-3.5 w-3.5" />
-              Tinh chỉnh ánh sáng
-            </h3>
-            {(brightness !== 0 || contrast !== 0) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setBrightness(0);
-                  setContrast(0);
-                  void applyWarpAndEnhance({ brightness: 0, contrast: 0 });
-                }}
-                className="text-[11px] text-indigo-400 hover:text-indigo-300"
-              >
-                Đặt lại
-              </button>
-            )}
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs text-slate-300">
-              <span className="inline-flex items-center gap-1.5">
-                <Sun className="h-3.5 w-3.5 text-amber-400" />
-                Độ sáng
-              </span>
-              <span className="font-mono text-[11px] text-slate-400">{brightness}</span>
-            </div>
-            <input
-              type="range"
-              min={-50}
-              max={50}
-              value={brightness}
-              onChange={(e) => setBrightness(Number(e.target.value))}
-              onMouseUp={() => void applyWarpAndEnhance()}
-              onTouchEnd={() => void applyWarpAndEnhance()}
-              className="w-full accent-indigo-500"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs text-slate-300">
-              <span className="inline-flex items-center gap-1.5">
-                <Contrast className="h-3.5 w-3.5 text-cyan-400" />
-                Độ tương phản
-              </span>
-              <span className="font-mono text-[11px] text-slate-400">{contrast}</span>
-            </div>
-            <input
-              type="range"
-              min={-50}
-              max={50}
-              value={contrast}
-              onChange={(e) => setContrast(Number(e.target.value))}
-              onMouseUp={() => void applyWarpAndEnhance()}
-              onTouchEnd={() => void applyWarpAndEnhance()}
-              className="w-full accent-indigo-500"
-            />
-          </div>
-        </div>
+      {/* Desktop Right Inspector Panel */}
+      <aside className="hidden lg:block w-72 shrink-0 border-l border-zinc-200 bg-white overflow-y-auto p-4 dark:border-zinc-800 dark:bg-zinc-950">
+        {renderInspectorControls()}
       </aside>
+
+      {/* Mobile Collapsible Bottom Sheet Inspector (Thumb-Friendly) */}
+      {mobileSheetOpen && (
+        <div className="lg:hidden fixed inset-x-0 bottom-[62px] z-30 flex flex-col max-h-[62vh] rounded-t-2xl border-t border-zinc-200 bg-white/95 backdrop-blur-md shadow-2xl dark:border-zinc-800 dark:bg-zinc-950/95">
+          <button
+            type="button"
+            onClick={() => setMobileSheetOpen(false)}
+            className="flex flex-col items-center py-2.5 border-b border-zinc-100 dark:border-zinc-800/80"
+            aria-label="Thu gọn bảng công cụ"
+          >
+            <span className="h-1 w-10 rounded-full bg-zinc-300 dark:bg-zinc-700" />
+            <span className="mt-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+              Bộ lọc & Tinh chỉnh
+            </span>
+          </button>
+          <div className="overflow-y-auto p-4">{renderInspectorControls()}</div>
+        </div>
+      )}
     </div>
   );
 };
-

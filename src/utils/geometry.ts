@@ -16,7 +16,7 @@ export const FULL_IMAGE_QUAD: QuadPoints = [
 ];
 
 export const MAX_STORAGE_LONG_EDGE = 2400;
-export const THUMBNAIL_LONG_EDGE = 420;
+export const THUMBNAIL_LONG_EDGE = 360;
 
 export function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;

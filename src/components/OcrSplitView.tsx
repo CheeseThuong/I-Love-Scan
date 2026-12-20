@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Cpu,
   Eye,
@@ -8,6 +10,8 @@ import {
   Loader2,
   ScanText,
   Sparkles,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { OcrLanguage, OcrWord, ScannerPage } from '../types/scanner';
 import { BlobImage } from './BlobImage';
@@ -45,6 +49,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
     page.editedText ?? page.ocrResult?.fullText ?? ''
   );
   const [showBoxes, setShowBoxes] = useState(true);
+  const [zoom, setZoom] = useState(1);
   const [hoveredWord, setHoveredWord] = useState<OcrWord | null>(null);
   const [copied, setCopied] = useState(false);
   const [mobilePane, setMobilePane] = useState<'split-text' | 'split-image'>('split-text');
@@ -52,6 +57,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
   useEffect(() => {
     setTextDraft(page.editedText ?? page.ocrResult?.fullText ?? '');
     setHoveredWord(null);
+    setZoom(1);
   }, [page.id, page.ocrResult?.recognizedAt]);
 
   const handleCopy = async () => {
@@ -61,7 +67,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard fallback ignored
+      // Clipboard permission ignored
     }
   };
 
@@ -71,15 +77,15 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
   const boxSrcH = Math.max(1, ocr?.imageHeight || page.height || 1);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-slate-950">
-      {/* OCR Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-4 py-2.5">
+    <div className="flex h-full flex-col overflow-hidden bg-white dark:bg-zinc-950">
+      {/* Clean Studio OCR Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-950">
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={language}
             onChange={(e) => onChangeLanguage(e.target.value as OcrLanguage)}
             disabled={ocrRunning}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 focus:border-indigo-500 focus:outline-none"
+            className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-medium text-zinc-800 focus:border-indigo-600 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
             aria-label="Chọn ngôn ngữ OCR"
           >
             <option value="vie+eng">Tiếng Việt + English (vie+eng)</option>
@@ -91,7 +97,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
             type="button"
             disabled={ocrRunning}
             onClick={() => void onRunPageOcr(page, language)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow hover:bg-indigo-500 disabled:opacity-50 transition"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 transition"
           >
             {ocrRunning ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -106,74 +112,78 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               type="button"
               disabled={ocrRunning}
               onClick={() => void onRunBatchOcr(language)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-600/30 disabled:opacity-50 transition"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition tabular-nums"
             >
-              <Sparkles className="h-3.5 w-3.5" />
-              OCR tất cả ({totalPages} trang)
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              OCR tất cả ({totalPages})
             </button>
           )}
         </div>
 
         <div className="flex items-center gap-2">
           <span
-            className="hidden xl:inline-flex items-center gap-1.5 rounded-full bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-300 ring-1 ring-slate-700"
+            className="hidden xl:inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
             title="Kiến trúc IOcrEngine sẵn sàng nâng cấp sang PaddleOCR ONNX"
           >
-            <Cpu className="h-3 w-3 text-cyan-400" />
-            IOcrEngine: {ocr?.engineName ?? 'Tesseract.js WASM'}
+            <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+            {ocr?.engineName ?? 'Tesseract.js WASM'}
           </span>
 
           {totalPages > 1 && (
-            <div className="flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 text-xs">
+            <div className="flex items-center gap-0.5 rounded-lg border border-zinc-200 bg-zinc-50 px-1 py-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-900 tabular-nums">
               <button
                 type="button"
                 disabled={pageNumber <= 1}
                 onClick={() => onNavigatePage(-1)}
-                className="px-1 text-slate-300 hover:text-white disabled:opacity-30"
+                className="rounded p-0.5 text-zinc-600 hover:bg-zinc-200/70 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                aria-label="Trang trước"
               >
-                ‹
+                <ChevronLeft className="h-3.5 w-3.5" />
               </button>
-              <span className="font-medium text-slate-200">
-                Trang {pageNumber}/{totalPages}
+              <span className="px-1.5 font-medium text-zinc-800 dark:text-zinc-200">
+                {pageNumber}/{totalPages}
               </span>
               <button
                 type="button"
                 disabled={pageNumber >= totalPages}
                 onClick={() => onNavigatePage(1)}
-                className="px-1 text-slate-300 hover:text-white disabled:opacity-30"
+                className="rounded p-0.5 text-zinc-600 hover:bg-zinc-200/70 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                aria-label="Trang sau"
               >
-                ›
+                <ChevronRight className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
         </div>
       </div>
 
-      {/* Live Progress Bar */}
+      {/* Real Progress Bar */}
       {ocrRunning && (
-        <div className="border-b border-indigo-500/20 bg-indigo-950/40 px-4 py-2">
-          <div className="flex items-center justify-between text-xs text-indigo-200 mb-1">
-            <span>{ocrStatusText || 'Đang nhận diện văn bản trong ocr.worker.ts...'}</span>
-            <span className="font-mono">{Math.round(ocrProgress * 100)}%</span>
+        <div className="border-b border-zinc-200 bg-indigo-50/70 px-4 py-2 dark:border-zinc-800 dark:bg-indigo-950/30">
+          <div className="flex items-center justify-between text-xs text-indigo-900 dark:text-indigo-200 mb-1.5 tabular-nums">
+            <span className="font-medium">
+              {ocrStatusText || 'Đang nhận diện văn bản trong ocr.worker.ts...'}
+            </span>
+            <span className="font-semibold">{Math.round(ocrProgress * 100)}%</span>
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-indigo-200/70 dark:bg-zinc-800">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all duration-200"
+              className="h-full rounded-full bg-indigo-600 transition-all duration-200"
               style={{ width: `${Math.max(5, Math.round(ocrProgress * 100))}%` }}
             />
           </div>
         </div>
       )}
 
-      {/* Mobile Pane Switcher (< lg) */}
-      <div className="flex lg:hidden border-b border-slate-800 bg-slate-900/50 p-1.5 gap-1.5">
+      {/* Mobile Pane Switcher */}
+      <div className="flex lg:hidden border-b border-zinc-200 bg-zinc-50 p-1.5 gap-1.5 dark:border-zinc-800 dark:bg-zinc-900">
         <button
           type="button"
           onClick={() => setMobilePane('split-text')}
-          className={`flex-1 rounded-lg py-1.5 text-xs font-semibold ${
+          className={`flex-1 rounded-lg py-1.5 text-xs font-semibold tabular-nums transition ${
             mobilePane === 'split-text'
               ? 'bg-indigo-600 text-white'
-              : 'text-slate-400 hover:text-white'
+              : 'text-zinc-600 dark:text-zinc-400'
           }`}
         >
           Văn bản OCR ({wordCount} từ)
@@ -181,63 +191,44 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
         <button
           type="button"
           onClick={() => setMobilePane('split-image')}
-          className={`flex-1 rounded-lg py-1.5 text-xs font-semibold ${
+          className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
             mobilePane === 'split-image'
               ? 'bg-indigo-600 text-white'
-              : 'text-slate-400 hover:text-white'
+              : 'text-zinc-600 dark:text-zinc-400'
           }`}
         >
           Ảnh quét & Khung từ
         </button>
       </div>
 
-      {/* Desktop Split-Screen (Left: Scanned Image + Word Boxes | Right: Editable OCR Text) */}
+      {/* Desktop Split-Screen: Left Dot-Grid Image Canvas | Right Editorial Text */}
       <div className="flex flex-1 flex-col lg:flex-row overflow-hidden">
-        {/* Left Pane: Scanned Image + Bounding Boxes */}
+        {/* Left Pane: Scanned Document + Floating Glass Controls */}
         <div
-          className={`relative flex-1 lg:w-1/2 flex-col overflow-hidden border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-950 ${
+          className={`canvas-dot-grid relative flex-1 lg:w-1/2 flex-col overflow-hidden border-b lg:border-b-0 lg:border-r border-zinc-200 dark:border-zinc-800 ${
             mobilePane === 'split-image' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          <div className="flex items-center justify-between border-b border-slate-800/70 px-4 py-2 text-xs text-slate-400">
-            <span className="font-medium text-slate-300">
-              Bản quét ({page.width}×{page.height})
-            </span>
-            <div className="flex items-center gap-2">
-              {hoveredWord && (
-                <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-cyan-300">
-                  “{hoveredWord.text}” ({Math.round(hoveredWord.confidence)}%)
-                </span>
-              )}
-              {ocr && ocr.words.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowBoxes((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
-                >
-                  {showBoxes ? (
-                    <>
-                      <EyeOff className="h-3 w-3" /> Ẩn khung từ
-                    </>
-                  ) : (
-                    <>
-                      <Eye className="h-3 w-3" /> Hiện khung từ ({ocr.words.length})
-                    </>
-                  )}
-                </button>
-              )}
+          {hoveredWord && (
+            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20">
+              <div className="studio-glass px-3 py-1 text-xs font-medium text-zinc-900 dark:text-zinc-100 tabular-nums">
+                “{hoveredWord.text}” · {Math.round(hoveredWord.confidence)}%
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="flex flex-1 items-center justify-center overflow-auto p-4">
-            <div className="relative inline-block max-h-full max-w-full">
+          <div className="flex flex-1 items-center justify-center overflow-auto p-6 pb-20">
+            <div
+              style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
+              className="relative inline-block max-h-full max-w-full transition-transform duration-150"
+            >
               <BlobImage
                 blob={page.processedBlob}
                 alt={`Bản quét trang ${pageNumber}`}
-                className="max-h-[calc(100vh-240px)] max-w-full rounded-lg object-contain shadow-2xl ring-1 ring-slate-800"
+                className="max-h-[calc(100vh-220px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
 
-              {/* Interactive OCR Word Bounding Box Overlay */}
+              {/* Word Bounding Box Overlay */}
               {showBoxes && ocr && ocr.words.length > 0 && (
                 <svg
                   viewBox={`0 0 ${boxSrcW} ${boxSrcH}`}
@@ -247,13 +238,13 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
                   {ocr.words.map((word, idx) => {
                     const conf = word.confidence;
                     const stroke =
-                      conf >= 80 ? '#10b981' : conf >= 55 ? '#f59e0b' : '#f43f5e';
+                      conf >= 80 ? '#4f46e5' : conf >= 55 ? '#d97706' : '#e11d48';
                     const fill =
                       hoveredWord === word
-                        ? 'rgba(56, 189, 248, 0.35)'
+                        ? 'rgba(79, 70, 229, 0.28)'
                         : conf >= 80
-                          ? 'rgba(16, 185, 129, 0.1)'
-                          : 'rgba(245, 158, 11, 0.14)';
+                          ? 'rgba(79, 70, 229, 0.08)'
+                          : 'rgba(217, 119, 6, 0.12)';
 
                     return (
                       <rect
@@ -264,7 +255,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
                         height={Math.max(1, word.bbox.y1 - word.bbox.y0)}
                         fill={fill}
                         stroke={stroke}
-                        strokeWidth={Math.max(1, boxSrcW * 0.0014)}
+                        strokeWidth={Math.max(1, boxSrcW * 0.0012)}
                         className="cursor-pointer transition-colors"
                         onMouseEnter={() => setHoveredWord(word)}
                         onMouseLeave={() => setHoveredWord(null)}
@@ -275,22 +266,82 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               )}
             </div>
           </div>
+
+          {/* Floating Glass Pill over Document Pane */}
+          <div className="pointer-events-none absolute bottom-4 inset-x-4 z-20 flex justify-center">
+            <div className="studio-glass pointer-events-auto flex items-center gap-1 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() =>
+                  setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))
+                }
+                className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10"
+                title="Thu nhỏ"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="min-w-[2.7rem] rounded-xl px-1.5 py-1 font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 tabular-nums"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))
+                }
+                className="rounded-xl p-1.5 text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10"
+                title="Phóng to"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+
+              {ocr && ocr.words.length > 0 && (
+                <>
+                  <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
+                  <button
+                    type="button"
+                    onClick={() => setShowBoxes((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 font-medium transition tabular-nums ${
+                      showBoxes
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {showBoxes ? (
+                      <>
+                        <EyeOff className="h-3.5 w-3.5" /> Ẩn khung ({ocr.words.length})
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="h-3.5 w-3.5" /> Khung từ ({ocr.words.length})
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
         </div>
 
-        {/* Right Pane: Editable OCR Text */}
+        {/* Right Pane: Crisp Editorial Text Area */}
         <div
-          className={`flex-1 lg:w-1/2 flex-col overflow-hidden bg-slate-900/40 ${
+          className={`flex-1 lg:w-1/2 flex-col overflow-hidden bg-white dark:bg-zinc-950 ${
             mobilePane === 'split-text' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          <div className="flex items-center justify-between border-b border-slate-800/70 px-4 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2 text-slate-400">
-              <span className="font-semibold text-slate-200">Văn bản trích xuất</span>
-              <span>• {wordCount} từ</span>
+          <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-2 text-xs dark:border-zinc-800">
+            <div className="flex flex-wrap items-center gap-2 text-zinc-500 dark:text-zinc-400 tabular-nums">
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                Văn bản trích xuất
+              </span>
+              <span>· {wordCount} từ</span>
               {ocr && (
                 <>
-                  <span>• Tin cậy {Math.round(ocr.confidence)}%</span>
-                  <span>• {(ocr.durationMs / 1000).toFixed(2)}s</span>
+                  <span>· Tin cậy {Math.round(ocr.confidence)}%</span>
+                  <span>· {(ocr.durationMs / 1000).toFixed(2)}s</span>
                 </>
               )}
             </div>
@@ -299,11 +350,11 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               type="button"
               disabled={!textDraft.trim()}
               onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
             >
               {copied ? (
                 <>
-                  <Check className="h-3 w-3 text-emerald-400" />
+                  <Check className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
                   Đã chép
                 </>
               ) : (
@@ -315,7 +366,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
             </button>
           </div>
 
-          <div className="flex-1 p-4 flex flex-col">
+          <div className="flex-1 p-4 lg:p-6 flex flex-col">
             <textarea
               value={textDraft}
               onChange={(e) => {
@@ -326,9 +377,9 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               placeholder={
                 ocrRunning
                   ? 'Đang nhận diện văn bản...'
-                  : 'Nhấn "Nhận diện trang này" để chạy Tesseract.js OCR (Tiếng Việt + English) 100% offline. Bạn có thể sửa trực tiếp văn bản tại đây trước khi xuất Word (.docx) hoặc Searchable PDF.'
+                  : 'Nhấn "Nhận diện trang này" để chạy Tesseract.js OCR (Tiếng Việt + English) 100% offline. Bạn có thể biên tập trực tiếp văn bản tại đây trước khi xuất Word (.docx) hoặc Searchable PDF.'
               }
-              className="flex-1 w-full resize-none rounded-2xl border border-slate-800 bg-slate-950/90 p-4 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none font-sans"
+              className="flex-1 w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 text-sm leading-relaxed text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:bg-zinc-900 transition"
               spellCheck={false}
             />
           </div>
@@ -337,4 +388,3 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
     </div>
   );
 };
-

@@ -1,17 +1,35 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  ArrowLeft,
-  ArrowRight,
+  DndContext,
+  DragOverlay,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  rectSortingStrategy,
+  sortableKeyboardCoordinates,
+  useSortable,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
   Camera,
-  CheckCircle2,
+  Check,
   Crop,
+  Eye,
   FileText,
   FileUp,
-  GripVertical,
   RotateCw,
   ScanText,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { FilterMode, ScannerPage } from '../types/scanner';
 import { BlobImage } from './BlobImage';
@@ -19,113 +37,315 @@ import { BlobImage } from './BlobImage';
 const FILTER_LABELS: Record<FilterMode, string> = {
   original: 'Gốc',
   'magic-color': 'Magic Color',
-  'document-bw': 'Văn bản B&W',
-  grayscale: 'Thang xám',
+  'document-bw': 'B&W',
+  grayscale: 'Xám',
   sharpen: 'Làm nét',
 };
 
 interface PageGridProps {
   pages: ScannerPage[];
-  selectedPageId: string | null;
-  onSelectPage: (pageId: string) => void;
+  selectedPageIds: Set<string>;
+  primaryPageId: string | null;
+  pendingSkeletonCount: number;
+  onCardClick: (pageId: string, index: number, e: React.MouseEvent) => void;
+  onToggleCheckbox: (pageId: string, index: number) => void;
+  onClearSelection: () => void;
+  onSelectAll: () => void;
+  onOpenQuickLook: (pageId: string) => void;
   onOpenCropEditor: (pageId: string) => void;
   onOpenOcrSplit: (pageId: string) => void;
-  onRotatePage: (page: ScannerPage) => void;
-  onDeletePage: (pageId: string) => void;
+  onRotatePages: (pageIds: string[]) => void;
+  onDeletePages: (pageIds: string[]) => void;
+  onOcrPages: (pageIds: string[]) => void;
   onReorderPages: (orderedIds: string[]) => void;
   onUploadClick: () => void;
   onOpenCamera: () => void;
-  onBatchOcr: () => void;
   batchOcrRunning: boolean;
 }
 
-export const PageGrid: React.FC<PageGridProps> = ({
-  pages,
-  selectedPageId,
-  onSelectPage,
+interface SortablePageCardProps {
+  page: ScannerPage;
+  index: number;
+  isSelected: boolean;
+  isPrimary: boolean;
+  anySelected: boolean;
+  onCardClick: (e: React.MouseEvent) => void;
+  onToggleCheckbox: () => void;
+  onOpenQuickLook: () => void;
+  onOpenCropEditor: () => void;
+  onOpenOcrSplit: () => void;
+}
+
+const SortablePageCard: React.FC<SortablePageCardProps> = ({
+  page,
+  index,
+  isSelected,
+  isPrimary,
+  anySelected,
+  onCardClick,
+  onToggleCheckbox,
+  onOpenQuickLook,
   onOpenCropEditor,
   onOpenOcrSplit,
-  onRotatePage,
-  onDeletePage,
+}) => {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: page.id });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+
+  const hasOcr = Boolean(page.ocrResult?.fullText || page.editedText);
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      {...attributes}
+      {...listeners}
+      onClick={onCardClick}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onOpenCropEditor();
+      }}
+      className={`group relative flex flex-col select-none rounded-xl transition-all duration-150 cursor-grab active:cursor-grabbing ${
+        isDragging
+          ? 'opacity-30 scale-[0.98] ring-2 ring-dashed ring-indigo-600/70 bg-indigo-500/5'
+          : ''
+      }`}
+    >
+      {/* Document Paper Stage */}
+      <div
+        className={`relative aspect-[3/4] w-full overflow-hidden rounded-xl border p-2.5 flex items-center justify-center transition-all ${
+          isSelected
+            ? 'border-indigo-600 bg-indigo-600/[0.04] ring-2 ring-indigo-600/25 dark:border-indigo-500 dark:bg-indigo-500/10 dark:ring-indigo-500/30'
+            : isPrimary
+              ? 'border-zinc-300 bg-white/80 dark:border-zinc-700 dark:bg-zinc-900/70'
+              : 'border-zinc-200/90 bg-white/75 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:hover:border-zinc-700'
+        }`}
+      >
+        {/* Crisp Paper Sheet Presentation */}
+        <div className="relative flex h-full w-full items-center justify-center">
+          <BlobImage
+            blob={page.thumbnailBlob}
+            lazy
+            alt={`Trang ${index + 1}`}
+            className="max-h-full max-w-full rounded-[3px] bg-white object-contain shadow-sm ring-1 ring-black/10 dark:ring-white/10"
+          />
+        </div>
+
+        {/* Multi-Select Checkbox (Top-Left) */}
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleCheckbox();
+          }}
+          aria-label={`Chọn trang ${index + 1}`}
+          className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-md border transition ${
+            isSelected
+              ? 'border-indigo-600 bg-indigo-600 text-white'
+              : anySelected
+                ? 'border-zinc-400/80 bg-white/90 text-transparent hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
+                : 'border-zinc-300 bg-white/90 text-transparent opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
+          }`}
+        >
+          <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+        </button>
+
+        {/* Subtle Status Indicator (Top-Right) */}
+        <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-1">
+          {hasOcr && (
+            <span className="rounded-md bg-zinc-900/80 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm dark:bg-zinc-100/90 dark:text-zinc-900">
+              OCR
+            </span>
+          )}
+          <span className="rounded-md bg-white/85 px-1.5 py-0.5 text-[10px] font-medium text-zinc-700 ring-1 ring-zinc-200/80 backdrop-blur-sm dark:bg-zinc-900/80 dark:text-zinc-300 dark:ring-white/10">
+            {FILTER_LABELS[page.filter]}
+          </span>
+        </div>
+
+        {/* Subtle Hover Floating Pill Actions (Bottom Center) */}
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute inset-x-2.5 bottom-2.5 flex items-center justify-center gap-1 rounded-xl border border-zinc-200/80 bg-white/90 p-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition backdrop-blur-md shadow-sm dark:border-white/15 dark:bg-zinc-900/90"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenQuickLook();
+            }}
+            className="flex items-center justify-center rounded-lg p-1.5 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white transition"
+            title="Xem nhanh (Space)"
+          >
+            <Eye className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCropEditor();
+            }}
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+            title="Chỉnh sửa 4 góc & Bộ lọc"
+          >
+            <Crop className="h-3.5 w-3.5" />
+            <span>Sửa</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenOcrSplit();
+            }}
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+            title="Nhận diện OCR"
+          >
+            <ScanText className="h-3.5 w-3.5" />
+            <span>OCR</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Minimal Apple Preview Metadata Caption */}
+      <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] tabular-nums">
+        <span
+          className={`font-medium ${
+            isSelected
+              ? 'text-indigo-600 dark:text-indigo-400'
+              : 'text-zinc-700 dark:text-zinc-300'
+          }`}
+        >
+          Trang {index + 1}
+        </span>
+        <span className="text-zinc-500 dark:text-zinc-500">
+          {page.width}×{page.height}
+          {page.detectionMethod !== 'full-frame' && (
+            <span className="ml-1 text-[10px]">
+              ·{' '}
+              {page.detectionMethod === 'onnx+opencv'
+                ? 'AI+CV'
+                : page.detectionMethod === 'onnx-seg'
+                  ? 'Seg'
+                  : page.detectionMethod === 'onnx'
+                    ? 'AI'
+                    : 'CV'}
+            </span>
+          )}
+        </span>
+      </div>
+    </div>
+  );
+};
+
+export const PageGrid: React.FC<PageGridProps> = ({
+  pages,
+  selectedPageIds,
+  primaryPageId,
+  pendingSkeletonCount,
+  onCardClick,
+  onToggleCheckbox,
+  onClearSelection,
+  onSelectAll,
+  onOpenQuickLook,
+  onOpenCropEditor,
+  onOpenOcrSplit,
+  onRotatePages,
+  onDeletePages,
+  onOcrPages,
   onReorderPages,
   onUploadClick,
   onOpenCamera,
-  onBatchOcr,
   batchOcrRunning,
 }) => {
-  const [draggedId, setDraggedId] = useState<string | null>(null);
-  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
 
-  const movePage = (fromIdx: number, toIdx: number) => {
-    if (toIdx < 0 || toIdx >= pages.length || fromIdx === toIdx) return;
-    const next = [...pages];
-    const [moved] = next.splice(fromIdx, 1);
-    next.splice(toIdx, 0, moved);
-    onReorderPages(next.map((p) => p.id));
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  );
+
+  const pageIds = useMemo(() => pages.map((p) => p.id), [pages]);
+  const activeDragIndex = activeDragId ? pages.findIndex((p) => p.id === activeDragId) : -1;
+  const activeDragPage = activeDragIndex >= 0 ? pages[activeDragIndex] : null;
+  const selectedIdsArray = useMemo(() => Array.from(selectedPageIds), [selectedPageIds]);
+  const selectedCount = selectedIdsArray.length;
+
+  const handleDragStart = (event: DragStartEvent) => {
+    setActiveDragId(String(event.active.id));
   };
 
-  const handleDropOnCard = (targetId: string) => {
-    if (!draggedId || draggedId === targetId) {
-      setDraggedId(null);
-      setDragOverId(null);
-      return;
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    setActiveDragId(null);
+    if (!over || active.id === over.id) return;
+    const oldIdx = pages.findIndex((p) => p.id === active.id);
+    const newIdx = pages.findIndex((p) => p.id === over.id);
+    if (oldIdx !== -1 && newIdx !== -1) {
+      const reordered = arrayMove(pages, oldIdx, newIdx);
+      onReorderPages(reordered.map((p) => p.id));
     }
-    const fromIdx = pages.findIndex((p) => p.id === draggedId);
-    const toIdx = pages.findIndex((p) => p.id === targetId);
-    if (fromIdx !== -1 && toIdx !== -1) {
-      movePage(fromIdx, toIdx);
-    }
-    setDraggedId(null);
-    setDragOverId(null);
   };
 
-  if (pages.length === 0) {
+  if (pages.length === 0 && pendingSkeletonCount === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center px-4 py-10">
-        <div className="w-full max-w-xl rounded-3xl border-2 border-dashed border-slate-700/80 bg-slate-900/50 p-8 text-center shadow-2xl">
-          <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-400 ring-1 ring-indigo-500/30">
-            <FileUp className="h-8 w-8" />
+      <div className="canvas-dot-grid flex h-full flex-col items-center justify-center px-4 py-10">
+        <div className="w-full max-w-lg rounded-2xl border border-dashed border-zinc-300 bg-white/90 p-8 text-center backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/80">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
+            <FileUp className="h-6 w-6" />
           </div>
-          <h2 className="text-xl font-bold text-white">
-            Bắt đầu quét tài liệu thông minh
+          <h2 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            Bắt đầu quét tài liệu
           </h2>
-          <p className="mt-2 text-sm text-slate-400 leading-relaxed">
-            Kéo & thả nhiều ảnh (<span className="text-slate-200">JPG, PNG, WebP</span>) hoặc
-            tệp <span className="text-slate-200">PDF nhiều trang</span> vào bất cứ đâu trên màn
-            hình, hoặc mở Camera chụp hàng loạt. 100% xử lý offline trên trình duyệt.
+          <p className="mt-1.5 text-sm text-zinc-500 dark:text-zinc-400 leading-relaxed">
+            Kéo thả ảnh (JPG, PNG, WebP) hoặc tệp PDF nhiều trang vào đây, hay mở Camera AI
+            chụp hàng loạt. Xử lý 100% offline trên trình duyệt.
           </p>
 
-          <div className="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
+          <div className="mt-6 flex flex-col sm:flex-row items-center justify-center gap-2.5">
             <button
               type="button"
               onClick={onOpenCamera}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-950/60 hover:bg-indigo-500 transition"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 transition"
             >
               <Camera className="h-4 w-4" />
-              Mở Camera chụp hàng loạt
+              Mở Camera AI
             </button>
             <button
               type="button"
               onClick={onUploadClick}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-slate-800 px-5 py-3 text-sm font-semibold text-slate-100 ring-1 ring-slate-700 hover:bg-slate-700 transition"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-800 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700/80 transition"
             >
               <FileUp className="h-4 w-4" />
               Chọn ảnh hoặc PDF
             </button>
           </div>
 
-          <div className="mt-6 grid grid-cols-3 gap-2 border-t border-slate-800 pt-5 text-[11px] text-slate-400">
+          <div className="mt-6 grid grid-cols-3 gap-2 border-t border-zinc-200/80 pt-4 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
             <div className="flex flex-col items-center gap-1">
-              <Sparkles className="h-4 w-4 text-cyan-400" />
-              <span>AI ONNX + OpenCV</span>
+              <Sparkles className="h-4 w-4 text-zinc-400 dark:text-zinc-500" />
+              <span>ONNX + OpenCV</span>
             </div>
             <div className="flex flex-col items-center gap-1">
-              <ScanText className="h-4 w-4 text-emerald-400" />
-              <span>OCR Việt + Anh</span>
+              <ScanText className="h-4 w-4 text-zinc-400 dark:text-zinc-500" />
+              <span>OCR Việt · Anh</span>
             </div>
             <div className="flex flex-col items-center gap-1">
-              <FileText className="h-4 w-4 text-indigo-400" />
-              <span>Searchable PDF & Word</span>
+              <FileText className="h-4 w-4 text-zinc-400 dark:text-zinc-500" />
+              <span>Searchable PDF</span>
             </div>
           </div>
         </div>
@@ -134,211 +354,209 @@ export const PageGrid: React.FC<PageGridProps> = ({
   }
 
   return (
-    <div className="flex h-full flex-col">
-      {/* Grid Action Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/40 px-4 py-2.5">
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <span className="font-semibold text-slate-200">{pages.length} trang</span>
-          <span className="hidden sm:inline">•</span>
-          <span className="hidden sm:inline">
-            Kéo thả thẻ trang để sắp xếp lại thứ tự xuất PDF / Word
+    <div className="canvas-dot-grid relative flex h-full flex-col overflow-hidden">
+      {/* Minimal Studio Sub-Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/80 px-4 py-2 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/70">
+        <div className="flex items-center gap-2.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+            {pages.length} trang
+          </span>
+          <span className="hidden md:inline text-zinc-300 dark:text-zinc-700">|</span>
+          <span className="hidden md:inline">
+            Kéo thả sắp xếp · Shift+Click chọn khoảng · Space xem nhanh
           </span>
         </div>
 
         <div className="flex items-center gap-2">
+          {pages.length > 0 && (
+            <button
+              type="button"
+              onClick={selectedCount === pages.length ? onClearSelection : onSelectAll}
+              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition"
+            >
+              {selectedCount === pages.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={batchOcrRunning}
-            onClick={onBatchOcr}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/20 px-3 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-600/30 disabled:opacity-50 transition"
+            disabled={batchOcrRunning || pages.length === 0}
+            onClick={() => onOcrPages(pageIds)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
           >
-            <ScanText className="h-3.5 w-3.5" />
-            {batchOcrRunning ? 'Đang chạy OCR...' : 'OCR tất cả trang'}
+            <ScanText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            {batchOcrRunning ? 'Đang OCR...' : 'OCR tất cả'}
           </button>
 
           <button
             type="button"
             onClick={onUploadClick}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-slate-700 hover:bg-slate-700 transition"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 transition"
           >
             <FileUp className="h-3.5 w-3.5" />
-            Thêm ảnh / PDF
+            Thêm trang
           </button>
         </div>
       </div>
 
-      {/* Responsive Reorderable Page Grid */}
-      <div className="flex-1 overflow-y-auto p-4">
-        <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-          {pages.map((page, index) => {
-            const isSelected = page.id === selectedPageId;
-            const isDragTarget = dragOverId === page.id && draggedId !== page.id;
-            const hasOcr = Boolean(page.ocrResult?.fullText || page.editedText);
+      {/* Sortable Document Grid with Lazy IntersectionObserver Thumbnails */}
+      <div
+        className="flex-1 overflow-y-auto p-4 lg:p-6 pb-24"
+        onClick={(e) => {
+          if (e.target === e.currentTarget && selectedCount > 0) {
+            onClearSelection();
+          }
+        }}
+      >
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onDragCancel={() => setActiveDragId(null)}
+        >
+          <SortableContext items={pageIds} strategy={rectSortingStrategy}>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+              {pages.map((page, index) => (
+                <SortablePageCard
+                  key={page.id}
+                  page={page}
+                  index={index}
+                  isSelected={selectedPageIds.has(page.id)}
+                  isPrimary={primaryPageId === page.id}
+                  anySelected={selectedCount > 0}
+                  onCardClick={(e) => onCardClick(page.id, index, e)}
+                  onToggleCheckbox={() => onToggleCheckbox(page.id, index)}
+                  onOpenQuickLook={() => onOpenQuickLook(page.id)}
+                  onOpenCropEditor={() => onOpenCropEditor(page.id)}
+                  onOpenOcrSplit={() => onOpenOcrSplit(page.id)}
+                />
+              ))}
 
-            return (
-              <div
-                key={page.id}
-                draggable
-                onDragStart={() => setDraggedId(page.id)}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (draggedId && draggedId !== page.id) {
-                    setDragOverId(page.id);
-                  }
-                }}
-                onDragLeave={() => {
-                  if (dragOverId === page.id) setDragOverId(null);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  handleDropOnCard(page.id);
-                }}
-                onDragEnd={() => {
-                  setDraggedId(null);
-                  setDragOverId(null);
-                }}
-                onClick={() => onSelectPage(page.id)}
-                className={`group relative flex flex-col overflow-hidden rounded-2xl border bg-slate-900/80 transition cursor-pointer ${
-                  isDragTarget
-                    ? 'border-cyan-400 ring-2 ring-cyan-400/40 scale-[1.01]'
-                    : isSelected
-                      ? 'border-indigo-500 ring-2 ring-indigo-500/35'
-                      : 'border-slate-800 hover:border-slate-700'
-                }`}
-              >
-                {/* Preview Container */}
-                <div className="relative aspect-[3/4] w-full overflow-hidden bg-slate-950 flex items-center justify-center p-2">
-                  <BlobImage
-                    blob={page.thumbnailBlob}
-                    alt={`Trang ${index + 1}`}
-                    className="max-h-full max-w-full rounded object-contain shadow-md"
-                  />
-
-                  {/* Top-left order & drag badge */}
-                  <div className="absolute left-2 top-2 flex items-center gap-1 rounded-lg bg-slate-950/85 px-2 py-0.5 text-[11px] font-bold text-white ring-1 ring-white/10 backdrop-blur-sm">
-                    <GripVertical className="h-3 w-3 text-slate-400 hidden sm:inline" />
-                    <span>{index + 1}</span>
+              {/* Skeleton Loaders while PDF pages or Batch photos are rendering */}
+              {Array.from({ length: pendingSkeletonCount }).map((_, idx) => (
+                <div key={`skel-${idx}`} className="flex flex-col">
+                  <div className="aspect-[3/4] w-full rounded-xl border border-zinc-200/80 bg-white/80 p-3 dark:border-zinc-800 dark:bg-zinc-900/70">
+                    <div className="flex h-full w-full flex-col justify-between rounded-md bg-zinc-200/75 p-3 animate-pulse dark:bg-zinc-800/80">
+                      <div className="space-y-2">
+                        <div className="h-2.5 w-3/4 rounded bg-zinc-300 dark:bg-zinc-700" />
+                        <div className="h-2 w-full rounded bg-zinc-300/80 dark:bg-zinc-700/80" />
+                        <div className="h-2 w-5/6 rounded bg-zinc-300/80 dark:bg-zinc-700/80" />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="h-2 w-2/3 rounded bg-zinc-300/70 dark:bg-zinc-700/70" />
+                        <div className="h-2 w-1/2 rounded bg-zinc-300/70 dark:bg-zinc-700/70" />
+                      </div>
+                    </div>
                   </div>
-
-                  {/* Top-right status badges */}
-                  <div className="absolute right-2 top-2 flex flex-col items-end gap-1">
-                    {hasOcr && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950 shadow"
-                        title={`Đã nhận diện OCR (${page.ocrResult?.words.length ?? 0} từ)`}
-                      >
-                        <CheckCircle2 className="h-3 w-3" />
-                        OCR
-                      </span>
-                    )}
-                    <span className="rounded-md bg-slate-950/80 px-1.5 py-0.5 text-[10px] font-medium text-cyan-300 ring-1 ring-white/10">
-                      {FILTER_LABELS[page.filter]}
-                    </span>
-                  </div>
-
-                  {/* Quick Hover Actions on Desktop */}
-                  <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1 rounded-xl bg-slate-950/90 p-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition backdrop-blur-md ring-1 ring-white/10">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenCropEditor(page.id);
-                      }}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium text-slate-200 hover:bg-indigo-600 hover:text-white transition"
-                      title="Chỉnh 4 góc & Bộ lọc"
-                    >
-                      <Crop className="h-3.5 w-3.5" />
-                      <span className="hidden md:inline">Cắt</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenOcrSplit(page.id);
-                      }}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium text-slate-200 hover:bg-emerald-600 hover:text-white transition"
-                      title="Mở OCR chia đôi"
-                    >
-                      <ScanText className="h-3.5 w-3.5" />
-                      <span className="hidden md:inline">OCR</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRotatePage(page);
-                      }}
-                      className="flex items-center justify-center rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white transition"
-                      title="Xoay 90°"
-                    >
-                      <RotateCw className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeletePage(page.id);
-                      }}
-                      className="flex items-center justify-center rounded-lg p-1.5 text-rose-400 hover:bg-rose-600 hover:text-white transition"
-                      title="Xóa trang"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="mt-2 flex items-center justify-between px-1">
+                    <div className="h-3 w-12 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
+                    <div className="h-3 w-14 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
                   </div>
                 </div>
+              ))}
+            </div>
+          </SortableContext>
 
-                {/* Card Footer: Metadata & Reorder arrows */}
-                <div className="flex items-center justify-between border-t border-slate-800/80 px-2.5 py-2 text-[11px] text-slate-400">
-                  <div className="truncate">
-                    <span className="text-slate-300 font-medium">
-                      {page.width}×{page.height}
-                    </span>
-                    <span className="ml-1.5 text-[10px] text-slate-500">
-                      {page.detectionMethod === 'onnx+opencv'
-                        ? 'AI+CV'
-                        : page.detectionMethod === 'onnx-seg'
-                          ? 'AI Seg'
-                          : page.detectionMethod === 'onnx'
-                            ? 'AI'
-                            : page.detectionMethod === 'opencv'
-                              ? 'CV'
-                              : 'Full'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      disabled={index === 0}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        movePage(index, index - 1);
-                      }}
-                      className="rounded p-1 hover:bg-slate-800 hover:text-white disabled:opacity-25"
-                      title="Di chuyển lên trước"
-                    >
-                      <ArrowLeft className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={index === pages.length - 1}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        movePage(index, index + 1);
-                      }}
-                      className="rounded p-1 hover:bg-slate-800 hover:text-white disabled:opacity-25"
-                      title="Di chuyển ra sau"
-                    >
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
-                  </div>
+          {/* Smooth Floating Drag Ghost Overlay */}
+          <DragOverlay adjustScale={false} dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0, 0, 1)' }}>
+            {activeDragPage ? (
+              <div className="w-44 rounded-xl border-2 border-indigo-600 bg-white/95 p-2.5 shadow-xl backdrop-blur-md dark:bg-zinc-900/95">
+                <div className="aspect-[3/4] flex items-center justify-center overflow-hidden rounded">
+                  <BlobImage
+                    blob={activeDragPage.thumbnailBlob}
+                    alt={`Đang kéo trang ${activeDragIndex + 1}`}
+                    className="max-h-full max-w-full rounded-[3px] object-contain"
+                  />
+                </div>
+                <div className="mt-1.5 flex items-center justify-between text-[11px] font-medium text-indigo-600 dark:text-indigo-400 tabular-nums">
+                  <span>Trang {activeDragIndex + 1}</span>
+                  <span>
+                    {activeDragPage.width}×{activeDragPage.height}
+                  </span>
                 </div>
               </div>
-            );
-          })}
-        </div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
       </div>
+
+      {/* Floating Glass Bulk Action Bar (visible when >= 1 page is selected) */}
+      {selectedCount > 0 && (
+        <div className="pointer-events-none fixed bottom-20 lg:bottom-6 inset-x-0 z-30 flex justify-center px-4">
+          <div className="studio-glass pointer-events-auto flex flex-wrap items-center gap-1.5 px-3 py-2 shadow-lg">
+            <span className="px-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+              {selectedCount} trang đã chọn
+            </span>
+
+            <div className="h-4 w-px bg-zinc-200 dark:bg-white/15" />
+
+            {selectedCount === 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onOpenQuickLook(selectedIdsArray[0])}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+                  title="Xem nhanh toàn màn hình (Space)"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Xem nhanh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenCropEditor(selectedIdsArray[0])}
+                  className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+                >
+                  <Crop className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Cắt & Lọc</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onRotatePages(selectedIdsArray)}
+              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Xoay phải 90° (R)"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Xoay 90°</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={batchOcrRunning}
+              onClick={() => onOcrPages(selectedIdsArray)}
+              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+            >
+              <ScanText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden sm:inline">OCR</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onDeletePages(selectedIdsArray)}
+              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 transition"
+              title="Xóa trang chọn (Delete)"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Xóa</span>
+            </button>
+
+            <div className="h-4 w-px bg-zinc-200 dark:bg-white/15" />
+
+            <button
+              type="button"
+              onClick={onClearSelection}
+              className="rounded-xl p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white transition"
+              aria-label="Bỏ chọn"
+              title="Bỏ chọn (Esc)"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
-

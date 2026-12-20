@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Download,
@@ -17,6 +17,7 @@ import type {
   ScannerDocument,
   ScannerPage,
 } from '../types/scanner';
+import { useDebouncedRafCallback } from '../hooks/useDebouncedCallback';
 import { exportClient } from '../services/workers/exportClient';
 import { createId, deleteExportRecord, saveExportRecord } from '../db/scannerDb';
 import {
@@ -50,6 +51,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   const [title, setTitle] = useState(activeDoc.title);
   const [pageSize, setPageSize] = useState<PdfPageSize>('a4');
   const [watermarkText, setWatermarkText] = useState('');
+  const [watermarkOpacityDraft, setWatermarkOpacityDraft] = useState(0.18);
   const [watermarkOpacity, setWatermarkOpacity] = useState(0.18);
   const [showPageNumbers, setShowPageNumbers] = useState(true);
   const [pageNumberPrefix, setPageNumberPrefix] = useState('Trang');
@@ -61,6 +63,15 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   const [progressValue, setProgressValue] = useState(0);
   const [latestExport, setLatestExport] = useState<ExportRecord | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTitle(activeDoc.title);
+  }, [activeDoc.id, activeDoc.title]);
+
+  // Performance Guardrail: 120ms debounce + rAF for watermark opacity slider
+  const debouncedWatermark = useDebouncedRafCallback((val: number) => {
+    setWatermarkOpacity(val);
+  }, 120);
 
   const ocrPageCount = pages.filter((p) => p.ocrResult || p.editedText?.trim()).length;
   const webShareAvailable = canUseWebShareFiles();
@@ -150,99 +161,102 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-slate-950 p-4 lg:p-6">
-      <div className="mx-auto max-w-4xl space-y-6">
-        {/* Format Cards */}
+    <div className="canvas-dot-grid h-full overflow-y-auto p-4 lg:p-6">
+      <div className="mx-auto max-w-4xl space-y-5 pb-10">
+        {/* Format Selector Cards (Clean Studio Style, Single Accent) */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <button
-            type="button"
-            onClick={() => setExportKind('searchable-pdf')}
-            className={`flex flex-col items-start gap-2 rounded-2xl border p-4 text-left transition ${
-              exportKind === 'searchable-pdf'
-                ? 'border-indigo-500 bg-indigo-600/15 ring-2 ring-indigo-500/30'
-                : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
-            }`}
-          >
-            <div className="flex w-full items-center justify-between">
-              <FileCheck2 className="h-5 w-5 text-cyan-400" />
-              <span className="rounded-full bg-cyan-500/20 px-2 py-0.5 text-[10px] font-semibold text-cyan-300">
-                Khuyên dùng
-              </span>
-            </div>
-            <div>
-              <div className="text-sm font-bold text-white">Searchable PDF</div>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Nhúng lớp chữ ẩn Unicode (Roboto TTF) cho phép Ctrl+F & bôi đen chọn chữ.
-              </p>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setExportKind('pdf')}
-            className={`flex flex-col items-start gap-2 rounded-2xl border p-4 text-left transition ${
-              exportKind === 'pdf'
-                ? 'border-indigo-500 bg-indigo-600/15 ring-2 ring-indigo-500/30'
-                : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
-            }`}
-          >
-            <FileText className="h-5 w-5 text-indigo-400" />
-            <div>
-              <div className="text-sm font-bold text-white">PDF Chuẩn</div>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Đóng gói nhiều trang quét sắc nét kèm Watermark tiếng Việt & số trang.
-              </p>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setExportKind('docx')}
-            className={`flex flex-col items-start gap-2 rounded-2xl border p-4 text-left transition ${
-              exportKind === 'docx'
-                ? 'border-indigo-500 bg-indigo-600/15 ring-2 ring-indigo-500/30'
-                : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
-            }`}
-          >
-            <FileSpreadsheet className="h-5 w-5 text-emerald-400" />
-            <div>
-              <div className="text-sm font-bold text-white">Word (.docx)</div>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Xuất văn bản OCR chỉnh sửa được trong Microsoft Word / Google Docs.
-              </p>
-            </div>
-          </button>
+          {[
+            {
+              id: 'searchable-pdf' as const,
+              title: 'Searchable PDF',
+              badge: 'Khuyên dùng',
+              desc: 'Nhúng lớp chữ ẩn Unicode (Roboto TTF) cho phép Ctrl+F & bôi đen chọn chữ.',
+              icon: FileCheck2,
+            },
+            {
+              id: 'pdf' as const,
+              title: 'PDF Chuẩn',
+              badge: null,
+              desc: 'Đóng gói nhiều trang quét sắc nét kèm Watermark tiếng Việt & số trang.',
+              icon: FileText,
+            },
+            {
+              id: 'docx' as const,
+              title: 'Word (.docx)',
+              badge: null,
+              desc: 'Xuất văn bản OCR chỉnh sửa được trong Microsoft Word / Google Docs.',
+              icon: FileSpreadsheet,
+            },
+          ].map((card) => {
+            const Icon = card.icon;
+            const active = exportKind === card.id;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                onClick={() => setExportKind(card.id)}
+                className={`flex flex-col items-start gap-2 rounded-2xl border p-4 text-left transition ${
+                  active
+                    ? 'border-indigo-600 bg-white ring-2 ring-indigo-600/20 dark:border-indigo-500 dark:bg-zinc-900 dark:ring-indigo-500/25'
+                    : 'border-zinc-200/90 bg-white/80 hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-900/60 dark:hover:border-zinc-700'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between">
+                  <Icon
+                    className={`h-5 w-5 ${
+                      active
+                        ? 'text-indigo-600 dark:text-indigo-400'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  />
+                  {card.badge && (
+                    <span className="rounded-md bg-indigo-600/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300">
+                      {card.badge}
+                    </span>
+                  )}
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    {card.title}
+                  </div>
+                  <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                    {card.desc}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
         </div>
 
-        {/* OCR readiness notice for Searchable PDF / Word */}
+        {/* OCR Readiness Notice */}
         {(exportKind === 'searchable-pdf' || exportKind === 'docx') &&
           pages.length > 0 &&
           ocrPageCount < pages.length && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-xs text-amber-200">
-              <div className="flex items-center gap-2.5">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/70 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
+              <div className="flex items-center gap-2.5 tabular-nums">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                 <span>
                   Hiện có <strong>{ocrPageCount}/{pages.length}</strong> trang đã chạy OCR.
-                  Chạy OCR trước sẽ giúp lớp chữ ẩn Searchable PDF / nội dung Word đầy đủ.
+                  Chạy OCR trước để nhúng đầy đủ lớp chữ tìm kiếm / văn bản Word.
                 </span>
               </div>
               <button
                 type="button"
                 disabled={batchOcrRunning}
                 onClick={() => void onRunBatchOcr()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-700 disabled:opacity-50 transition"
               >
                 <ScanText className="h-3.5 w-3.5" />
-                {batchOcrRunning ? 'Đang chạy OCR...' : 'Chạy OCR toàn bộ ngay'}
+                {batchOcrRunning ? 'Đang chạy OCR...' : 'Chạy OCR toàn bộ'}
               </button>
             </div>
           )}
 
         {/* Export Configuration Form */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-4 dark:border-zinc-800 dark:bg-zinc-900/80">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+              <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
                 Tên tệp / Tiêu đề tài liệu
               </label>
               <input
@@ -250,19 +264,19 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Nhập tên tài liệu..."
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
               />
             </div>
 
             {exportKind !== 'docx' ? (
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
                   Khổ trang PDF
                 </label>
                 <select
                   value={pageSize}
                   onChange={(e) => setPageSize(e.target.value as PdfPageSize)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 >
                   <option value="a4">Chuẩn A4 (210 × 297 mm)</option>
                   <option value="letter">US Letter (8.5 × 11 in)</option>
@@ -271,13 +285,13 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
               </div>
             ) : (
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
                   Nội dung trong tệp Word (.docx)
                 </label>
                 <select
                   value={docxMode}
                   onChange={(e) => setDocxMode(e.target.value as DocxContentMode)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 >
                   <option value="text-and-images">Ảnh quét + Văn bản OCR</option>
                   <option value="text-only">Chỉ văn bản OCR (dễ biên tập)</option>
@@ -288,44 +302,60 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
           </div>
 
           {exportKind !== 'docx' ? (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-t border-slate-800 pt-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 border-t border-zinc-200/80 pt-4 dark:border-zinc-800">
               <div className="space-y-2">
-                <label className="block text-xs font-semibold text-slate-300">
-                  Watermark chéo (Hỗ trợ đầy đủ tiếng Việt Unicode)
+                <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  Watermark chéo (Tiếng Việt Unicode)
                 </label>
                 <input
                   type="text"
                   value={watermarkText}
                   onChange={(e) => setWatermarkText(e.target.value)}
                   placeholder="VD: BẢN SAO LƯU — NỘI BỘ"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                 />
                 {watermarkText.trim() && (
-                  <div className="flex items-center gap-3 text-xs text-slate-400">
-                    <span>Độ đậm:</span>
-                    <input
-                      type="range"
-                      min={0.06}
-                      max={0.5}
-                      step={0.02}
-                      value={watermarkOpacity}
-                      onChange={(e) => setWatermarkOpacity(Number(e.target.value))}
-                      className="flex-1 accent-indigo-500"
-                    />
-                    <span className="font-mono">{Math.round(watermarkOpacity * 100)}%</span>
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+                      <span>Độ mờ:</span>
+                      <input
+                        type="range"
+                        min={0.06}
+                        max={0.5}
+                        step={0.02}
+                        value={watermarkOpacityDraft}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setWatermarkOpacityDraft(v);
+                          debouncedWatermark.trigger(v);
+                        }}
+                        className="flex-1 accent-indigo-600"
+                      />
+                      <span className="font-mono w-9 text-right">
+                        {Math.round(watermarkOpacityDraft * 100)}%
+                      </span>
+                    </div>
+                    <div className="relative h-10 overflow-hidden rounded-lg border border-zinc-200 bg-white flex items-center justify-center dark:border-zinc-800">
+                      <span
+                        style={{ opacity: watermarkOpacityDraft }}
+                        className="text-xs font-bold tracking-wider text-zinc-800 -rotate-6 select-none"
+                      >
+                        {watermarkText}
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>
 
               <div className="space-y-2">
-                <label className="flex items-center gap-2 text-xs font-semibold text-slate-300 cursor-pointer">
+                <label className="flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={showPageNumbers}
                     onChange={(e) => setShowPageNumbers(e.target.checked)}
-                    className="h-4 w-4 rounded accent-indigo-500"
+                    className="h-4 w-4 rounded accent-indigo-600"
                   />
-                  Đánh số trang chân PDF (Font Roboto-Regular.ttf)
+                  Đánh số trang chân PDF (Roboto-Regular.ttf)
                 </label>
                 {showPageNumbers && (
                   <input
@@ -333,36 +363,36 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     value={pageNumberPrefix}
                     onChange={(e) => setPageNumberPrefix(e.target.value)}
                     placeholder="Trang"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm text-zinc-900 focus:border-indigo-600 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
                   />
                 )}
               </div>
             </div>
           ) : (
-            <div className="border-t border-slate-800 pt-4">
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-300 cursor-pointer">
+            <div className="border-t border-zinc-200/80 pt-4 dark:border-zinc-800">
+              <label className="flex items-center gap-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={docxHeaderFooter}
                   onChange={(e) => setDocxHeaderFooter(e.target.checked)}
-                  className="h-4 w-4 rounded accent-indigo-500"
+                  className="h-4 w-4 rounded accent-indigo-600"
                 />
                 Thêm tiêu đề đầu trang (Header) & đánh số trang cuối trang (Footer)
               </label>
             </div>
           )}
 
-          {/* Export CTA & Progress */}
-          <div className="border-t border-slate-800 pt-4 space-y-3">
+          {/* Export CTA & Real Progress */}
+          <div className="border-t border-zinc-200/80 pt-4 space-y-3 dark:border-zinc-800">
             {exporting && (
               <div>
-                <div className="flex items-center justify-between text-xs text-indigo-300 mb-1">
+                <div className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300 mb-1.5 tabular-nums">
                   <span>{progressText}</span>
-                  <span className="font-mono">{Math.round(progressValue * 100)}%</span>
+                  <span className="font-semibold">{Math.round(progressValue * 100)}%</span>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-cyan-400 transition-all"
+                    className="h-full rounded-full bg-indigo-600 transition-all duration-150"
                     style={{ width: `${Math.max(8, Math.round(progressValue * 100))}%` }}
                   />
                 </div>
@@ -370,17 +400,17 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
             )}
 
             {errorMsg && (
-              <div className="rounded-xl bg-rose-950/60 border border-rose-500/30 px-3.5 py-2 text-xs text-rose-200">
+              <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-950/60 dark:text-rose-200">
                 {errorMsg}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 disabled={exporting || pages.length === 0}
                 onClick={() => void handleExport()}
-                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-950/60 hover:bg-indigo-500 disabled:opacity-40 transition"
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-40 transition tabular-nums"
               >
                 {exporting ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -390,8 +420,8 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 {exportKind === 'searchable-pdf'
                   ? `Tạo Searchable PDF (${pages.length} trang)`
                   : exportKind === 'pdf'
-                    ? `Tạo tệp PDF (${pages.length} trang)`
-                    : `Tạo tệp Word .docx (${pages.length} trang)`}
+                    ? `Tạo PDF (${pages.length} trang)`
+                    : `Tạo Word .docx (${pages.length} trang)`}
               </button>
 
               {latestExport && (
@@ -399,18 +429,18 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                   <button
                     type="button"
                     onClick={() => downloadBlob(latestExport.blob, latestExport.fileName)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-500 transition"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 transition"
                   >
-                    <Download className="h-4 w-4" />
-                    Tải xuống ngay
+                    <Download className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    Tải xuống
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleShareRecord(latestExport)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 px-4 py-3 text-sm font-semibold text-slate-100 ring-1 ring-slate-700 hover:bg-slate-700 transition"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700 transition"
                   >
-                    <Share2 className="h-4 w-4 text-cyan-400" />
-                    {webShareAvailable ? 'Chia sẻ (Web Share)' : 'Chia sẻ / Tải'}
+                    <Share2 className="h-4 w-4" />
+                    {webShareAvailable ? 'Chia sẻ' : 'Chia sẻ / Tải'}
                   </button>
                 </>
               )}
@@ -418,21 +448,21 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
           </div>
         </div>
 
-        {/* Saved Export Blobs History (IndexedDB) */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-white">
-              Tệp đã xuất (Lưu cục bộ dạng Blob trong IndexedDB)
+        {/* Saved Export History (IndexedDB Blob) */}
+        <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-3 dark:border-zinc-800 dark:bg-zinc-900/80">
+          <div className="flex items-center justify-between tabular-nums">
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              Tệp đã xuất (IndexedDB Blob)
             </h3>
-            <span className="text-xs text-slate-400">{exportHistory.length} tệp</span>
+            <span className="text-xs text-zinc-500">{exportHistory.length} tệp</span>
           </div>
 
           {exportHistory.length === 0 ? (
-            <p className="text-xs text-slate-500 py-2">
+            <p className="text-xs text-zinc-500 py-2">
               Chưa có tệp nào được xuất cho tài liệu này.
             </p>
           ) : (
-            <div className="divide-y divide-slate-800/80">
+            <div className="divide-y divide-zinc-200/80 dark:divide-zinc-800">
               {exportHistory.map((rec) => (
                 <div
                   key={rec.id}
@@ -440,36 +470,28 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                          rec.format === 'searchable-pdf'
-                            ? 'bg-cyan-500/20 text-cyan-300'
-                            : rec.format === 'docx'
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-indigo-500/20 text-indigo-300'
-                        }`}
-                      >
+                      <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                         {rec.format === 'searchable-pdf'
                           ? 'Searchable PDF'
                           : rec.format === 'docx'
                             ? 'DOCX'
                             : 'PDF'}
                       </span>
-                      <span className="truncate text-sm font-medium text-slate-100">
+                      <span className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
                         {rec.fileName}
                       </span>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
-                      {rec.pageCount} trang • {formatBytes(rec.size)} •{' '}
+                    <div className="mt-0.5 text-[11px] text-zinc-500 tabular-nums">
+                      {rec.pageCount} trang · {formatBytes(rec.size)} ·{' '}
                       {formatDateTime(rec.createdAt)}
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => void handleShareRecord(rec)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-cyan-300 hover:bg-slate-700"
+                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 transition"
                       title="Chia sẻ qua Web Share API"
                     >
                       <Share2 className="h-3.5 w-3.5" />
@@ -478,7 +500,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => downloadBlob(rec.blob, rec.fileName)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/20 px-2.5 py-1.5 text-xs font-medium text-indigo-300 hover:bg-indigo-600/30"
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/10 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-600/20 dark:bg-indigo-500/20 dark:text-indigo-300 transition"
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">Tải</span>
@@ -486,7 +508,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => void deleteExportRecord(rec.id)}
-                      className="rounded-lg p-1.5 text-rose-400 hover:bg-rose-600/20"
+                      className="rounded-lg p-1.5 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 transition"
                       aria-label="Xóa tệp đã xuất"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -501,4 +523,3 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
     </div>
   );
 };
-
