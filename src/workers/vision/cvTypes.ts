@@ -1,0 +1,212 @@
+/**
+ * Minimal strict typings for the subset of the OpenCV.js (WASM) API used by the
+ * vision pipeline. Kept dependency-free so detector modules can be unit-tested
+ * in Node (type-stripping) against the real @techstark/opencv-js build.
+ */
+
+export interface CvDeletable {
+  delete(): void;
+}
+
+export interface CvRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CvMat extends CvDeletable {
+  rows: number;
+  cols: number;
+  data: Uint8Array;
+  data32S: Int32Array;
+  data32F: Float32Array;
+  data64F: Float64Array;
+  channels(): number;
+  type(): number;
+  empty(): boolean;
+  clone(): CvMat;
+  roi(rect: CvRect): CvMat;
+  copyTo(dst: CvMat, mask?: CvMat): void;
+  convertTo(dst: CvMat, rtype: number, alpha?: number, beta?: number): void;
+  setTo(scalar: CvScalar): void;
+}
+
+export interface CvMatVector extends CvDeletable {
+  size(): number;
+  get(index: number): CvMat;
+  push_back(mat: CvMat): void;
+}
+
+export interface CvScalar {
+  [index: number]: number;
+}
+
+export interface CvSize {
+  width: number;
+  height: number;
+}
+
+export interface CvCLAHE extends CvDeletable {
+  apply(src: CvMat, dst: CvMat): void;
+}
+
+export interface CvRotatedRect {
+  center: { x: number; y: number };
+  size: { width: number; height: number };
+  angle: number;
+}
+
+export interface CvModule {
+  CV_8UC1: number;
+  CV_8UC3: number;
+  CV_8UC4: number;
+  CV_32F: number;
+  CV_64F: number;
+  CV_32FC2: number;
+  COLOR_RGBA2RGB: number;
+  COLOR_RGB2RGBA: number;
+  COLOR_RGBA2GRAY: number;
+  COLOR_GRAY2RGBA: number;
+  COLOR_RGB2Lab: number;
+  COLOR_Lab2RGB: number;
+  COLOR_RGB2GRAY: number;
+  INTER_AREA: number;
+  INTER_LINEAR: number;
+  INTER_CUBIC: number;
+  BORDER_DEFAULT: number;
+  BORDER_REPLICATE: number;
+  BORDER_CONSTANT: number;
+  MORPH_RECT: number;
+  MORPH_ELLIPSE: number;
+  MORPH_CLOSE: number;
+  MORPH_OPEN: number;
+  THRESH_BINARY: number;
+  THRESH_BINARY_INV: number;
+  THRESH_OTSU: number;
+  ADAPTIVE_THRESH_GAUSSIAN_C: number;
+  RETR_EXTERNAL: number;
+  RETR_LIST: number;
+  CHAIN_APPROX_SIMPLE: number;
+  ROTATE_90_CLOCKWISE: number;
+  ROTATE_180: number;
+  ROTATE_90_COUNTERCLOCKWISE: number;
+  Mat: {
+    new (): CvMat;
+    new (rows: number, cols: number, type: number, scalar?: CvScalar): CvMat;
+  };
+  MatVector: new () => CvMatVector;
+  Size: new (w: number, h: number) => CvSize;
+  Rect: new (x: number, y: number, w: number, h: number) => CvRect;
+  Scalar: new (v0: number, v1?: number, v2?: number, v3?: number) => CvScalar;
+  CLAHE: new (clipLimit?: number, tileGridSize?: CvSize) => CvCLAHE;
+  createCLAHE?: (clipLimit?: number, tileGridSize?: CvSize) => CvCLAHE;
+  matFromArray(rows: number, cols: number, type: number, array: number[]): CvMat;
+  cvtColor(src: CvMat, dst: CvMat, code: number): void;
+  resize(src: CvMat, dst: CvMat, dsize: CvSize, fx?: number, fy?: number, interpolation?: number): void;
+  GaussianBlur(src: CvMat, dst: CvMat, ksize: CvSize, sigmaX: number): void;
+  medianBlur(src: CvMat, dst: CvMat, ksize: number): void;
+  bilateralFilter(
+    src: CvMat,
+    dst: CvMat,
+    d: number,
+    sigmaColor: number,
+    sigmaSpace: number,
+    borderType?: number
+  ): void;
+  Laplacian(
+    src: CvMat,
+    dst: CvMat,
+    ddepth: number,
+    ksize?: number,
+    scale?: number,
+    delta?: number,
+    borderType?: number
+  ): void;
+  meanStdDev(src: CvMat, mean: CvMat, stddev: CvMat): void;
+  Canny(src: CvMat, dst: CvMat, threshold1: number, threshold2: number, apertureSize?: number, L2gradient?: boolean): void;
+  threshold(src: CvMat, dst: CvMat, thresh: number, maxval: number, type: number): number;
+  adaptiveThreshold(
+    src: CvMat,
+    dst: CvMat,
+    maxValue: number,
+    adaptiveMethod: number,
+    thresholdType: number,
+    blockSize: number,
+    C: number
+  ): void;
+  getStructuringElement(shape: number, ksize: CvSize): CvMat;
+  morphologyEx(src: CvMat, dst: CvMat, op: number, kernel: CvMat): void;
+  dilate(src: CvMat, dst: CvMat, kernel: CvMat): void;
+  findContours(image: CvMat, contours: CvMatVector, hierarchy: CvMat, mode: number, method: number): void;
+  contourArea(contour: CvMat, oriented?: boolean): number;
+  arcLength(curve: CvMat, closed: boolean): number;
+  convexHull(points: CvMat, hull: CvMat, clockwise?: boolean, returnPoints?: boolean): void;
+  approxPolyDP(curve: CvMat, approxCurve: CvMat, epsilon: number, closed: boolean): void;
+  minAreaRect(points: CvMat): CvRotatedRect;
+  getPerspectiveTransform(src: CvMat, dst: CvMat): CvMat;
+  warpPerspective(
+    src: CvMat,
+    dst: CvMat,
+    M: CvMat,
+    dsize: CvSize,
+    flags?: number,
+    borderMode?: number,
+    borderValue?: CvScalar
+  ): void;
+  rotate(src: CvMat, dst: CvMat, rotateCode: number): void;
+  rectangle(img: CvMat, pt1: { x: number; y: number }, pt2: { x: number; y: number }, color: CvScalar, thickness?: number): void;
+  split(src: CvMat, mv: CvMatVector): void;
+  merge(mv: CvMatVector, dst: CvMat): void;
+  divide(src1: CvMat, src2: CvMat, dst: CvMat, scale?: number, dtype?: number): void;
+  max(src1: CvMat, src2: CvMat, dst: CvMat): void;
+  addWeighted(src1: CvMat, alpha: number, src2: CvMat, beta: number, gamma: number, dst: CvMat): void;
+}
+
+/**
+ * Engineering Rule 3 (OpenCV Memory Management):
+ * Tracks every allocated cv.Mat / cv.MatVector / cv.CLAHE inside one operation and
+ * guarantees .delete() on all of them (reverse allocation order) in a finally block.
+ */
+export class MatScope {
+  private readonly items: CvDeletable[] = [];
+
+  track<T extends CvDeletable>(obj: T): T {
+    this.items.push(obj);
+    return obj;
+  }
+
+  dispose(): void {
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      try {
+        this.items[i].delete();
+      } catch {
+        // already deleted
+      }
+    }
+    this.items.length = 0;
+  }
+}
+
+/** Resizes an RGBA/any Mat so its long edge is <= maxLongEdge (never upscales). */
+export function resizeToLongEdge(
+  cv: CvModule,
+  src: CvMat,
+  maxLongEdge: number,
+  scope: MatScope
+): CvMat {
+  const longEdge = Math.max(src.cols, src.rows);
+  if (longEdge <= maxLongEdge) return src;
+  const scale = maxLongEdge / longEdge;
+  const dst = scope.track(new cv.Mat());
+  cv.resize(
+    src,
+    dst,
+    new cv.Size(Math.max(16, Math.round(src.cols * scale)), Math.max(16, Math.round(src.rows * scale))),
+    0,
+    0,
+    cv.INTER_AREA
+  );
+  return dst;
+}
+
