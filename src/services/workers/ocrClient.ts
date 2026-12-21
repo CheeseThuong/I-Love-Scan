@@ -148,6 +148,9 @@ class OcrWorkerClient {
       }
       this.worker.terminate();
       this.worker = null;
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error('OCR Worker đã được giải phóng RAM tạm.'));
+      }
       this.pending.clear();
     }
   }

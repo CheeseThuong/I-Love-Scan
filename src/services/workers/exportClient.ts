@@ -193,6 +193,9 @@ class ExportWorkerClient {
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error('Export Worker đã được giải phóng RAM tạm.'));
+      }
       this.pending.clear();
     }
   }

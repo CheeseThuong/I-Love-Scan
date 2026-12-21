@@ -1741,13 +1741,38 @@ async function verifyMobilePerformanceAndNativeUxEngine() {
     assert.ok(hasChunk(lazyChunk), `Missing split lazy chunk for ${lazyChunk} in dist/assets`);
   }
 
-  const entryChunk = jsFiles.find((f) => f.startsWith('index-'));
-  assert.ok(entryChunk, 'Missing main index entry chunk in dist/assets');
-  const entrySizeKb = fs.statSync(path.join(assetsDir, entryChunk)).size / 1024;
+  const distHtml = fs.readFileSync(path.join(root, 'dist/index.html'), 'utf8');
+  const entryMatch = distHtml.match(/<script[^>]+src="\/assets\/(index-[^"]+\.js)"/);
+  assert.ok(entryMatch, 'Missing main index entry script tag in dist/index.html');
+  const entryChunk = entryMatch[1];
+  const entryPath = path.join(assetsDir, entryChunk);
+  const entrySizeKb = fs.statSync(entryPath).size / 1024;
   assert.ok(
     entrySizeKb < 120,
     `Main entry chunk ${entryChunk} is too heavy for 4G cold start: ${entrySizeKb.toFixed(1)} kB`
   );
+  const entryCode = fs.readFileSync(entryPath, 'utf8');
+  const preloadedHrefs = [...distHtml.matchAll(/<link rel="modulepreload"[^>]+href="([^"]+)"/g)].map(
+    (m) => m[1]
+  );
+  const staticImports = [...entryCode.matchAll(/from"\.\/([^"]+)"/g)].map((m) => m[1]);
+  const startupModules = [...preloadedHrefs, ...staticImports].join(' ');
+  for (const forbidden of [
+    'vendor-pdfjs',
+    'jszip',
+    'fontkit',
+    'ort.wasm',
+    'CameraScanner',
+    'ExportStudio',
+    'OcrSplitView',
+    'ocr.worker',
+    'export.worker',
+  ]) {
+    assert.ok(
+      !startupModules.includes(forbidden),
+      `Startup module graph must not eagerly load ${forbidden}: [${startupModules}]`
+    );
+  }
 
   // Verify heavy libraries are lazy-loaded inside workers, never statically imported at startup
   const ocrWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/ocr.worker.ts'), 'utf8');
@@ -1769,8 +1794,8 @@ async function verifyMobilePerformanceAndNativeUxEngine() {
   const cssSrc = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
   const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 
-  assert.ok(ocrClientSrc.includes('scheduleIdleTermination') && ocrClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in ocrClient');
-  assert.ok(expClientSrc.includes('scheduleIdleTermination') && expClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in exportClient');
+  assert.ok(ocrClientSrc.includes('scheduleIdleTerminate') && ocrClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in ocrClient');
+  assert.ok(expClientSrc.includes('scheduleIdleTerminate') && expClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in exportClient');
   assert.ok(
     camSrc.includes('playsInline') &&
       camSrc.includes('classifyRearLenses') &&
