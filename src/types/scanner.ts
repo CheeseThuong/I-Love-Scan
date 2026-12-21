@@ -10,11 +10,14 @@ export interface Point2D {
 export type QuadPoints = [Point2D, Point2D, Point2D, Point2D];
 
 export type FilterMode =
-  | 'original'
+  | 'auto-pro'
   | 'magic-color'
+  | 'original'
   | 'document-bw'
   | 'grayscale'
   | 'sharpen';
+
+export type SceneType = 'document_text' | 'color_glossy';
 
 export type OcrLanguage = 'vie+eng' | 'vie' | 'eng';
 
@@ -70,6 +73,10 @@ export interface OcrResult {
   lines: OcrLine[];
   words: OcrWord[];
   recognizedAt: number;
+  /** Clockwise rotation automatically applied before OCR to make text upright (0/90/180/270) */
+  appliedRotationDeg?: RotationAngle;
+  /** Whether the OCR language model was served directly from Offline Cache Storage */
+  loadedFromOfflineCache?: boolean;
 }
 
 export interface CornerDetectionResult {
@@ -78,6 +85,72 @@ export interface CornerDetectionResult {
   method: DetectionMethod;
   durationMs: number;
   onnxUsed: boolean;
+}
+
+export type ProcessedOutputFormat = 'jpeg' | 'webp';
+
+export interface PipelineStageTimings {
+  detectMs: number;
+  deskewMs: number;
+  warpMs: number;
+  filterMs: number;
+  totalMs: number;
+}
+
+export interface RectificationReport {
+  autoRectified: boolean;
+  trueAspectMethod: 'zhang-he' | 'geometric-mean' | 'affine-fallback' | 'naive-2d';
+  realAspectRatio: number;
+  snappedPaperLabel: string | null;
+  dewarped: boolean;
+  dewarpMaxBowPx: number;
+  orientationRotated90: boolean;
+  deskewAngleDeg: number;
+  illuminationFlattened: boolean;
+  /** Vision v3/v4 telemetry */
+  sceneType?: SceneType;
+  antiGlareApplied?: boolean;
+  glarePixelFraction?: number;
+  cornersSubpixelRefined?: boolean;
+  borderTrimmed?: boolean;
+  resolutionGuardTriggered?: boolean;
+  singlePassRemap?: boolean;
+  timings?: PipelineStageTimings;
+}
+
+/** Permanent pixel-level redaction rectangle in normalized [0..1] page coords */
+export interface RedactionRect {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  mode: 'blackout' | 'pixelate';
+}
+
+/** Placed signature or stamp overlay in normalized [0..1] page coords */
+export interface PageAnnotation {
+  id: string;
+  signatureId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Rotation in degrees (-45..45) */
+  rotation: number;
+  /** Opacity in (0.1..1] */
+  opacity: number;
+}
+
+/** Reusable transparent PNG signature / stamp stored strictly as Blob in IndexedDB */
+export interface SignatureAsset {
+  id: string;
+  name: string;
+  kind: 'signature' | 'stamp';
+  blob: Blob;
+  width: number;
+  height: number;
+  createdAt: number;
 }
 
 export interface ScannerDocument {
@@ -95,7 +168,7 @@ export interface ScannerPage {
   originalBlob: Blob;
   /** Perspective-warped & filtered scan image, stored strictly as Blob */
   processedBlob: Blob;
-  /** Lightweight <= 420px preview thumbnail, stored strictly as Blob */
+  /** Lightweight <= 360px preview thumbnail, stored strictly as Blob */
   thumbnailBlob: Blob;
   originalWidth: number;
   originalHeight: number;
@@ -105,9 +178,21 @@ export interface ScannerPage {
   corners: QuadPoints;
   detectionMethod: DetectionMethod;
   detectionConfidence: number;
+  /** Zero-Touch Auto-Flattening & True Geometry Rectification toggle (default true) */
+  autoRectify: boolean;
+  /** Telemetry of automatic geometry/flattening corrections performed by Vision Worker */
+  rectification?: RectificationReport;
+  /** Origin source label when merging multiple external PDFs + scanned docs */
+  sourceLabel?: string;
+  /** True pixel-redaction rectangles permanently flattened during export */
+  redactions?: RedactionRect[];
+  /** Placed signatures/stamps rendered onto this page */
+  annotations?: PageAnnotation[];
   filter: FilterMode;
   brightness: number;
   contrast: number;
+  /** Adaptive anti-glare suppression intensity (0..100, default 50) */
+  antiGlare?: number;
   rotation: RotationAngle;
   ocrResult?: OcrResult;
   editedText?: string;
@@ -115,9 +200,28 @@ export interface ScannerPage {
   updatedAt: number;
 }
 
-export type ExportFormat = 'pdf' | 'searchable-pdf' | 'docx';
+export type ExportFormat =
+  | 'pdf'
+  | 'searchable-pdf'
+  | 'docx'
+  | 'split-zip'
+  | 'images-zip'
+  | 'image';
 
 export type PdfPageSize = 'a4' | 'letter' | 'fit';
+export type PdfMarginPreset = 'none' | 'small' | 'standard';
+export type PdfOrientationMode = 'auto' | 'portrait' | 'landscape';
+export type PdfCompressionPreset = 'print' | 'balanced' | 'email' | 'target-size';
+
+export type PageNumberPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+export type PageNumberFormat = 'trang-slash' | 'slash' | 'dash' | 'trang-only';
 
 export type DocxContentMode = 'text-and-images' | 'text-only' | 'images-only';
 
@@ -125,10 +229,46 @@ export interface PdfExportOptions {
   title: string;
   searchable: boolean;
   pageSize: PdfPageSize;
+  margin: PdfMarginPreset;
+  orientation: PdfOrientationMode;
+  compression: PdfCompressionPreset;
+  /** Target max PDF size in MB when compression === 'target-size' */
+  targetMaxMb?: number;
   watermarkText: string;
   watermarkOpacity: number;
+  watermarkTiled: boolean;
+  watermarkColor: string;
   showPageNumbers: boolean;
+  pageNumberPosition: PageNumberPosition;
+  pageNumberFormat: PageNumberFormat;
   pageNumberPrefix: string;
+  pageNumberFontSize: number;
+  pageNumberColor: string;
+  skipCoverPage: boolean;
+  headerText: string;
+  footerText: string;
+  stripMetadata: boolean;
+  userPassword: string;
+  ownerPassword: string;
+  blockPrinting: boolean;
+  blockCopying: boolean;
+  blockModifying: boolean;
+}
+
+export type PdfSplitMode = 'ranges' | 'every-n' | 'single-pages';
+
+export interface PdfSplitOptions {
+  mode: PdfSplitMode;
+  rangesText: string;
+  everyN: number;
+  pdfOptions: PdfExportOptions;
+}
+
+export interface ImageBatchExportOptions {
+  title: string;
+  format: 'jpg' | 'png';
+  quality: number;
+  asZip: boolean;
 }
 
 export interface DocxExportOptions {
@@ -145,6 +285,8 @@ export interface ExportRecord {
   /** Stored strictly as Blob, never Base64 */
   blob: Blob;
   size: number;
+  /** Original estimated size before smart compression (for Before/After readout) */
+  originalSize?: number;
   pageCount: number;
   createdAt: number;
 }
@@ -158,4 +300,3 @@ export interface VisionEngineStatus {
   onnxThreads: number;
   crossOriginIsolated: boolean;
 }
-

@@ -1,5 +1,15 @@
-import type { DocxExportOptions, PdfExportOptions } from '../../types/scanner';
-import type { ExportMessage, ExportPageInput, ExportRequest } from '../../types/workers';
+import type {
+  DocxExportOptions,
+  ImageBatchExportOptions,
+  PdfExportOptions,
+  PdfSplitOptions,
+} from '../../types/scanner';
+import type {
+  ExportMessage,
+  ExportPageInput,
+  ExportRequest,
+  ExportSignatureAssetInput,
+} from '../../types/workers';
 
 export interface ExportProgressCallback {
   (progress: { status: string; progress: number }): void;
@@ -9,6 +19,11 @@ export interface ExportOutput {
   blob: Blob;
   fileName: string;
   durationMs: number;
+  originalBytes?: number;
+  finalBytes?: number;
+  partCount?: number;
+  appliedMaxEdge?: number;
+  appliedQuality?: number;
 }
 
 interface PendingExport {
@@ -44,6 +59,11 @@ class ExportWorkerClient {
             blob: msg.blob,
             fileName: msg.fileName,
             durationMs: msg.durationMs,
+            originalBytes: msg.originalBytes,
+            finalBytes: msg.finalBytes,
+            partCount: msg.partCount,
+            appliedMaxEdge: msg.appliedMaxEdge,
+            appliedQuality: msg.appliedQuality,
           });
         } else {
           entry.reject(new Error(msg.error));
@@ -60,42 +80,80 @@ class ExportWorkerClient {
     return this.worker;
   }
 
+  private dispatch(
+    req: ExportRequest,
+    onProgress?: ExportProgressCallback
+  ): Promise<ExportOutput> {
+    const worker = this.getWorker();
+    return new Promise<ExportOutput>((resolve, reject) => {
+      this.pending.set(req.id, { resolve, reject, onProgress });
+      worker.postMessage(req);
+    });
+  }
+
   exportPdf(
     pages: ExportPageInput[],
     options: PdfExportOptions,
+    signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
-    const id = `exp_pdf_${++this.seq}`;
-    const worker = this.getWorker();
-    return new Promise<ExportOutput>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onProgress });
-      const req: ExportRequest = {
-        id,
+    return this.dispatch(
+      {
+        id: `exp_pdf_${++this.seq}`,
         type: 'export-pdf',
-        payload: { pages, options },
-      };
-      worker.postMessage(req);
-    });
+        payload: { pages, signatures, options },
+      },
+      onProgress
+    );
+  }
+
+  splitPdf(
+    pages: ExportPageInput[],
+    options: PdfSplitOptions,
+    signatures: ExportSignatureAssetInput[] = [],
+    onProgress?: ExportProgressCallback
+  ): Promise<ExportOutput> {
+    return this.dispatch(
+      {
+        id: `exp_split_${++this.seq}`,
+        type: 'split-pdf',
+        payload: { pages, signatures, options },
+      },
+      onProgress
+    );
+  }
+
+  exportImages(
+    pages: ExportPageInput[],
+    options: ImageBatchExportOptions,
+    signatures: ExportSignatureAssetInput[] = [],
+    onProgress?: ExportProgressCallback
+  ): Promise<ExportOutput> {
+    return this.dispatch(
+      {
+        id: `exp_img_${++this.seq}`,
+        type: 'export-images',
+        payload: { pages, signatures, options },
+      },
+      onProgress
+    );
   }
 
   exportDocx(
     pages: ExportPageInput[],
     options: DocxExportOptions,
+    signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
-    const id = `exp_docx_${++this.seq}`;
-    const worker = this.getWorker();
-    return new Promise<ExportOutput>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onProgress });
-      const req: ExportRequest = {
-        id,
+    return this.dispatch(
+      {
+        id: `exp_docx_${++this.seq}`,
         type: 'export-docx',
-        payload: { pages, options },
-      };
-      worker.postMessage(req);
-    });
+        payload: { pages, signatures, options },
+      },
+      onProgress
+    );
   }
 }
 
 export const exportClient = new ExportWorkerClient();
-

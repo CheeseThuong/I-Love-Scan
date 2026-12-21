@@ -2,11 +2,17 @@ import type {
   CornerDetectionResult,
   DocxExportOptions,
   FilterMode,
+  ImageBatchExportOptions,
   LiveFrameAnalysis,
   OcrLanguage,
   OcrResult,
+  PageAnnotation,
   PdfExportOptions,
+  PdfSplitOptions,
+  ProcessedOutputFormat,
   QuadPoints,
+  RectificationReport,
+  RedactionRect,
   RotationAngle,
   VisionEngineStatus,
 } from './scanner';
@@ -29,8 +35,11 @@ export type VisionRequest =
         image: TransferableImage;
         useOnnx: boolean;
         autoWarp: boolean;
+        autoRectify: boolean;
         filter: FilterMode;
         maxLongEdge: number;
+        outputFormat?: ProcessedOutputFormat;
+        outputQuality?: number;
       };
     }
   | {
@@ -58,11 +67,15 @@ export type VisionRequest =
       payload: {
         originalImage: TransferableImage;
         corners: QuadPoints;
+        autoRectify: boolean;
         filter: FilterMode;
         brightness: number;
         contrast: number;
+        antiGlare: number;
         rotation: RotationAngle;
         maxLongEdge: number;
+        outputFormat?: ProcessedOutputFormat;
+        outputQuality?: number;
       };
     }
   | {
@@ -88,6 +101,7 @@ export interface IngestAndDetectWire {
   width: number;
   height: number;
   detection: CornerDetectionResult;
+  rectification: RectificationReport;
 }
 
 export interface WarpAndEnhanceWire {
@@ -96,6 +110,7 @@ export interface WarpAndEnhanceWire {
   width: number;
   height: number;
   durationMs: number;
+  rectification: RectificationReport;
 }
 
 export interface ComposeCccdWire {
@@ -116,6 +131,7 @@ export interface IngestAndDetectOutput {
   width: number;
   height: number;
   detection: CornerDetectionResult;
+  rectification: RectificationReport;
 }
 
 export interface WarpAndEnhanceOutput {
@@ -124,6 +140,7 @@ export interface WarpAndEnhanceOutput {
   width: number;
   height: number;
   durationMs: number;
+  rectification: RectificationReport;
 }
 
 export interface ComposeCccdOutput {
@@ -147,6 +164,13 @@ export type VisionResponse =
 
 // ==================== OCR WORKER PROTOCOL ====================
 
+export type OcrStage =
+  | 'downloading-model'
+  | 'loading-cache'
+  | 'initializing'
+  | 'auto-orienting'
+  | 'recognizing';
+
 export type OcrRequest =
   | {
       id: string;
@@ -154,6 +178,7 @@ export type OcrRequest =
       payload: {
         blob: Blob;
         language: OcrLanguage;
+        autoOrient?: boolean;
         engine?: 'tesseract' | 'paddle-onnx';
       };
     }
@@ -163,14 +188,20 @@ export type OcrMessage =
   | {
       id: string;
       kind: 'progress';
+      stage: OcrStage;
       status: string;
       progress: number;
+      fromCache?: boolean;
+      loadedBytes?: number;
+      totalBytes?: number;
     }
   | {
       id: string;
       kind: 'result';
       ok: true;
       data: OcrResult;
+      rotatedBlob?: Blob;
+      rotatedThumbnailBlob?: Blob;
     }
   | {
       id: string;
@@ -181,6 +212,11 @@ export type OcrMessage =
 
 // ==================== EXPORT WORKER PROTOCOL ====================
 
+export interface ExportSignatureAssetInput {
+  id: string;
+  blob: Blob;
+}
+
 export interface ExportPageInput {
   id: string;
   processedBlob: Blob;
@@ -188,6 +224,8 @@ export interface ExportPageInput {
   height: number;
   ocrResult?: OcrResult;
   editedText?: string;
+  redactions?: RedactionRect[];
+  annotations?: PageAnnotation[];
 }
 
 export type ExportRequest =
@@ -196,7 +234,26 @@ export type ExportRequest =
       type: 'export-pdf';
       payload: {
         pages: ExportPageInput[];
+        signatures: ExportSignatureAssetInput[];
         options: PdfExportOptions;
+      };
+    }
+  | {
+      id: string;
+      type: 'split-pdf';
+      payload: {
+        pages: ExportPageInput[];
+        signatures: ExportSignatureAssetInput[];
+        options: PdfSplitOptions;
+      };
+    }
+  | {
+      id: string;
+      type: 'export-images';
+      payload: {
+        pages: ExportPageInput[];
+        signatures: ExportSignatureAssetInput[];
+        options: ImageBatchExportOptions;
       };
     }
   | {
@@ -204,6 +261,7 @@ export type ExportRequest =
       type: 'export-docx';
       payload: {
         pages: ExportPageInput[];
+        signatures: ExportSignatureAssetInput[];
         options: DocxExportOptions;
       };
     };
@@ -222,6 +280,11 @@ export type ExportMessage =
       blob: Blob;
       fileName: string;
       durationMs: number;
+      originalBytes?: number;
+      finalBytes?: number;
+      partCount?: number;
+      appliedMaxEdge?: number;
+      appliedQuality?: number;
     }
   | {
       id: string;

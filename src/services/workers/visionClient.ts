@@ -2,6 +2,7 @@ import type {
   CornerDetectionResult,
   FilterMode,
   LiveFrameAnalysis,
+  ProcessedOutputFormat,
   QuadPoints,
   RotationAngle,
   VisionEngineStatus,
@@ -17,7 +18,31 @@ import type {
   WarpAndEnhanceOutput,
   WarpAndEnhanceWire,
 } from '../../types/workers';
-import { MAX_STORAGE_LONG_EDGE } from '../../utils/geometry';
+import { MAX_OUTPUT_SIDE } from '../../utils/geometry';
+
+export const OUTPUT_FORMAT_STORAGE_KEY = 'ils_output_format_v4';
+
+export function getOutputFormatPreference(): ProcessedOutputFormat {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(OUTPUT_FORMAT_STORAGE_KEY);
+      if (val === 'webp') return 'webp';
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return 'jpeg';
+}
+
+export function setOutputFormatPreference(fmt: ProcessedOutputFormat): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(OUTPUT_FORMAT_STORAGE_KEY, fmt);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type VisionRequestBody = DistributiveOmit<VisionRequest, 'id'>;
@@ -101,10 +126,14 @@ class VisionWorkerClient {
     blob: Blob;
     useOnnx?: boolean;
     autoWarp?: boolean;
+    autoRectify?: boolean;
     filter?: FilterMode;
     maxLongEdge?: number;
+    outputFormat?: ProcessedOutputFormat;
+    outputQuality?: number;
   }): Promise<IngestAndDetectOutput> {
     const image = await blobToTransferable(params.blob);
+    const fmt = params.outputFormat ?? getOutputFormatPreference();
     const wire = await this.call<IngestAndDetectWire>(
       {
         type: 'ingest-and-detect',
@@ -112,15 +141,19 @@ class VisionWorkerClient {
           image,
           useOnnx: params.useOnnx ?? true,
           autoWarp: params.autoWarp ?? true,
-          filter: params.filter ?? 'magic-color',
-          maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+          autoRectify: params.autoRectify ?? true,
+          filter: params.filter ?? 'auto-pro',
+          maxLongEdge: params.maxLongEdge ?? MAX_OUTPUT_SIDE,
+          outputFormat: fmt,
+          outputQuality: params.outputQuality ?? (fmt === 'webp' ? 0.95 : 0.94),
         },
       },
       [image.buffer]
     );
 
     return {
-      originalBlob: transferableToBlob(wire.originalImage),
+      // Preserve exact untouched originalBlob directly from upload/camera!
+      originalBlob: params.blob,
       processedBlob: transferableToBlob(wire.processedImage),
       thumbnailBlob: transferableToBlob(wire.thumbnailImage),
       originalWidth: wire.originalWidth,
@@ -128,6 +161,7 @@ class VisionWorkerClient {
       width: wire.width,
       height: wire.height,
       detection: wire.detection,
+      rectification: wire.rectification,
     };
   }
 
@@ -164,24 +198,33 @@ class VisionWorkerClient {
   async warpAndEnhance(params: {
     originalBlob: Blob;
     corners: QuadPoints;
+    autoRectify?: boolean;
     filter: FilterMode;
     brightness: number;
     contrast: number;
+    antiGlare?: number;
     rotation: RotationAngle;
     maxLongEdge?: number;
+    outputFormat?: ProcessedOutputFormat;
+    outputQuality?: number;
   }): Promise<WarpAndEnhanceOutput> {
     const originalImage = await blobToTransferable(params.originalBlob);
+    const fmt = params.outputFormat ?? getOutputFormatPreference();
     const wire = await this.call<WarpAndEnhanceWire>(
       {
         type: 'warp-and-enhance',
         payload: {
           originalImage,
           corners: params.corners,
+          autoRectify: params.autoRectify ?? true,
           filter: params.filter,
           brightness: params.brightness,
           contrast: params.contrast,
+          antiGlare: params.antiGlare ?? 50,
           rotation: params.rotation,
-          maxLongEdge: params.maxLongEdge ?? MAX_STORAGE_LONG_EDGE,
+          maxLongEdge: params.maxLongEdge ?? MAX_OUTPUT_SIDE,
+          outputFormat: fmt,
+          outputQuality: params.outputQuality ?? (fmt === 'webp' ? 0.95 : 0.94),
         },
       },
       [originalImage.buffer]
@@ -193,6 +236,7 @@ class VisionWorkerClient {
       width: wire.width,
       height: wire.height,
       durationMs: wire.durationMs,
+      rectification: wire.rectification,
     };
   }
 
@@ -218,7 +262,7 @@ class VisionWorkerClient {
           backImage,
           backCorners: params.backCorners,
           useOnnx: params.useOnnx ?? true,
-          filter: params.filter ?? 'magic-color',
+          filter: params.filter ?? 'auto-pro',
         },
       },
       [frontImage.buffer, backImage.buffer]

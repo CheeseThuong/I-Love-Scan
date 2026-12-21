@@ -21,22 +21,30 @@ import { CSS } from '@dnd-kit/utilities';
 import {
   Camera,
   Check,
+  CopyPlus,
+  CreditCard,
   Crop,
   Eye,
+  EyeOff,
+  FileDown,
   FileText,
   FileUp,
+  PenTool,
+  RefreshCw,
   RotateCw,
   ScanText,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { FilterMode, ScannerPage } from '../types/scanner';
 import { BlobImage } from './BlobImage';
 
 const FILTER_LABELS: Record<FilterMode, string> = {
+  'auto-pro': 'Auto Pro',
+  'magic-color': 'Magic v2',
   original: 'Gốc',
-  'magic-color': 'Magic Color',
   'document-bw': 'B&W',
   grayscale: 'Xám',
   sharpen: 'Làm nét',
@@ -53,8 +61,14 @@ interface PageGridProps {
   onSelectAll: () => void;
   onOpenQuickLook: (pageId: string) => void;
   onOpenCropEditor: (pageId: string) => void;
+  onOpenAnnotateStudio: (pageId: string) => void;
   onOpenOcrSplit: (pageId: string) => void;
   onRotatePages: (pageIds: string[]) => void;
+  onReprocessPages: (pageIds: string[]) => void;
+  onBatchFilterPages: (pageIds: string[], filter: FilterMode) => void;
+  onExtractSelectedPdf: (pageIds: string[]) => void;
+  onDuplicatePages: (pageIds: string[]) => void;
+  onComposeCccdSelected: (pageIds: [string, string]) => void;
   onDeletePages: (pageIds: string[]) => void;
   onOcrPages: (pageIds: string[]) => void;
   onReorderPages: (orderedIds: string[]) => void;
@@ -73,6 +87,7 @@ interface SortablePageCardProps {
   onToggleCheckbox: () => void;
   onOpenQuickLook: () => void;
   onOpenCropEditor: () => void;
+  onOpenAnnotateStudio: () => void;
   onOpenOcrSplit: () => void;
 }
 
@@ -86,6 +101,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
   onToggleCheckbox,
   onOpenQuickLook,
   onOpenCropEditor,
+  onOpenAnnotateStudio,
   onOpenOcrSplit,
 }) => {
   const {
@@ -103,6 +119,8 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
   };
 
   const hasOcr = Boolean(page.ocrResult?.fullText || page.editedText);
+  const hasRedactions = Boolean(page.redactions && page.redactions.length > 0);
+  const hasSignatures = Boolean(page.annotations && page.annotations.length > 0);
 
   return (
     <div
@@ -113,7 +131,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
       onClick={onCardClick}
       onDoubleClick={(e) => {
         e.stopPropagation();
-        onOpenCropEditor();
+        onOpenQuickLook();
       }}
       className={`group relative flex flex-col select-none rounded-xl transition-all duration-150 cursor-grab active:cursor-grabbing ${
         isDragging
@@ -163,6 +181,22 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
 
         {/* Subtle Status Indicator (Top-Right) */}
         <div className="pointer-events-none absolute right-2 top-2 flex items-center gap-1">
+          {hasRedactions && (
+            <span
+              className="rounded-md bg-rose-600/90 p-1 text-white backdrop-blur-sm"
+              title="Có vùng che mờ vĩnh viễn"
+            >
+              <EyeOff className="h-2.5 w-2.5" />
+            </span>
+          )}
+          {hasSignatures && (
+            <span
+              className="rounded-md bg-indigo-600/90 p-1 text-white backdrop-blur-sm"
+              title="Đã chèn chữ ký / con dấu"
+            >
+              <PenTool className="h-2.5 w-2.5" />
+            </span>
+          )}
           {hasOcr && (
             <span className="rounded-md bg-zinc-900/80 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm dark:bg-zinc-100/90 dark:text-zinc-900">
               OCR
@@ -176,7 +210,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
         {/* Subtle Hover Floating Pill Actions (Bottom Center) */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute inset-x-2.5 bottom-2.5 flex items-center justify-center gap-1 rounded-xl border border-zinc-200/80 bg-white/90 p-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition backdrop-blur-md shadow-sm dark:border-white/15 dark:bg-zinc-900/90"
+          className="absolute inset-x-2 bottom-2 flex items-center justify-center gap-0.5 rounded-xl border border-zinc-200/80 bg-white/90 p-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition backdrop-blur-md shadow-sm dark:border-white/15 dark:bg-zinc-900/90"
         >
           <button
             type="button"
@@ -185,7 +219,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
               onOpenQuickLook();
             }}
             className="flex items-center justify-center rounded-lg p-1.5 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white transition"
-            title="Xem nhanh (Space)"
+            title="Xem nhanh (Space / Double-Click)"
           >
             <Eye className="h-3.5 w-3.5" />
           </button>
@@ -195,7 +229,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
               e.stopPropagation();
               onOpenCropEditor();
             }}
-            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
             title="Chỉnh sửa 4 góc & Bộ lọc"
           >
             <Crop className="h-3.5 w-3.5" />
@@ -205,42 +239,44 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              onOpenAnnotateStudio();
+            }}
+            className="flex items-center justify-center rounded-lg p-1.5 text-zinc-600 hover:bg-indigo-600 hover:text-white dark:text-zinc-300 transition"
+            title="Che mờ thật & Chèn chữ ký"
+          >
+            <PenTool className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
               onOpenOcrSplit();
             }}
-            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+            className="flex items-center justify-center rounded-lg p-1.5 text-zinc-600 hover:bg-indigo-600 hover:text-white dark:text-zinc-300 transition"
             title="Nhận diện OCR"
           >
             <ScanText className="h-3.5 w-3.5" />
-            <span>OCR</span>
           </button>
         </div>
       </div>
 
-      {/* Minimal Apple Preview Metadata Caption */}
-      <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] tabular-nums">
+      {/* Minimal Apple Preview Metadata Caption + Smart Merge Source Tag */}
+      <div className="mt-1.5 flex items-center justify-between gap-1 px-1 text-[11px] tabular-nums">
         <span
-          className={`font-medium ${
+          className={`truncate font-medium ${
             isSelected
               ? 'text-indigo-600 dark:text-indigo-400'
               : 'text-zinc-700 dark:text-zinc-300'
           }`}
+          title={page.sourceLabel}
         >
-          Trang {index + 1}
+          Tr.{index + 1}
+          {page.sourceLabel ? (
+            <span className="ml-1 font-normal text-zinc-400">· {page.sourceLabel}</span>
+          ) : null}
         </span>
-        <span className="text-zinc-500 dark:text-zinc-500">
+        <span className="shrink-0 text-zinc-500 dark:text-zinc-500">
           {page.width}×{page.height}
-          {page.detectionMethod !== 'full-frame' && (
-            <span className="ml-1 text-[10px]">
-              ·{' '}
-              {page.detectionMethod === 'onnx+opencv'
-                ? 'AI+CV'
-                : page.detectionMethod === 'onnx-seg'
-                  ? 'Seg'
-                  : page.detectionMethod === 'onnx'
-                    ? 'AI'
-                    : 'CV'}
-            </span>
-          )}
         </span>
       </div>
     </div>
@@ -258,8 +294,14 @@ export const PageGrid: React.FC<PageGridProps> = ({
   onSelectAll,
   onOpenQuickLook,
   onOpenCropEditor,
+  onOpenAnnotateStudio,
   onOpenOcrSplit,
   onRotatePages,
+  onReprocessPages,
+  onBatchFilterPages,
+  onExtractSelectedPdf,
+  onDuplicatePages,
+  onComposeCccdSelected,
   onDeletePages,
   onOcrPages,
   onReorderPages,
@@ -268,6 +310,7 @@ export const PageGrid: React.FC<PageGridProps> = ({
   batchOcrRunning,
 }) => {
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -380,6 +423,17 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
           <button
             type="button"
+            disabled={pages.length === 0}
+            onClick={() => onReprocessPages(pageIds)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
+            title="Chạy lại Vision Engine v3 (Full-Res + Cân phẳng + Auto Pro Khử chói) từ ảnh gốc cho mọi trang"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span className="hidden sm:inline">Xử lý lại (v3)</span>
+          </button>
+
+          <button
+            type="button"
             disabled={batchOcrRunning || pages.length === 0}
             onClick={() => onOcrPages(pageIds)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
@@ -429,6 +483,7 @@ export const PageGrid: React.FC<PageGridProps> = ({
                   onToggleCheckbox={() => onToggleCheckbox(page.id, index)}
                   onOpenQuickLook={() => onOpenQuickLook(page.id)}
                   onOpenCropEditor={() => onOpenCropEditor(page.id)}
+                  onOpenAnnotateStudio={() => onOpenAnnotateStudio(page.id)}
                   onOpenOcrSplit={() => onOpenOcrSplit(page.id)}
                 />
               ))}
@@ -483,60 +538,125 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
       {/* Floating Glass Bulk Action Bar (visible when >= 1 page is selected) */}
       {selectedCount > 0 && (
-        <div className="pointer-events-none fixed bottom-20 lg:bottom-6 inset-x-0 z-30 flex justify-center px-4">
-          <div className="studio-glass pointer-events-auto flex flex-wrap items-center gap-1.5 px-3 py-2 shadow-lg">
+        <div className="pointer-events-none fixed bottom-20 lg:bottom-6 inset-x-0 z-30 flex justify-center px-3">
+          <div className="studio-glass pointer-events-auto relative flex flex-wrap items-center justify-center gap-1 px-2.5 py-2 shadow-lg">
             <span className="px-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
-              {selectedCount} trang đã chọn
+              {selectedCount} trang
             </span>
 
             <div className="h-4 w-px bg-zinc-200 dark:bg-white/15" />
 
-            {selectedCount === 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onOpenQuickLook(selectedIdsArray[0])}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
-                  title="Xem nhanh toàn màn hình (Space)"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Xem nhanh</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenCropEditor(selectedIdsArray[0])}
-                  className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
-                >
-                  <Crop className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Cắt & Lọc</span>
-                </button>
-              </>
-            )}
-
             <button
               type="button"
               onClick={() => onRotatePages(selectedIdsArray)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
-              title="Xoay phải 90° (R)"
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Xoay hàng loạt 90° (R)"
             >
               <RotateCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Xoay 90°</span>
+              <span className="hidden md:inline">Xoay</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => onReprocessPages(selectedIdsArray)}
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-500/15 transition"
+              title="Xử lý lại trang chọn từ ảnh gốc bằng Vision Engine v3 (Auto Pro)"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Xử lý lại</span>
+            </button>
+
+            {/* Batch Filter Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setFilterMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium transition ${
+                  filterMenuOpen
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
+                }`}
+                title="Áp bộ lọc hàng loạt"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Bộ lọc</span>
+              </button>
+              {filterMenuOpen && (
+                <div className="studio-glass absolute bottom-full left-1/2 mb-2 w-48 -translate-x-1/2 p-1 shadow-xl">
+                  {(
+                    [
+                      ['auto-pro', 'Tự động (Auto Pro)'],
+                      ['magic-color', 'Magic Color v2'],
+                      ['original', 'Gốc (Đã căn phẳng)'],
+                      ['document-bw', 'Đen trắng (Sauvola)'],
+                      ['grayscale', 'Thang xám'],
+                    ] as Array<[FilterMode, string]>
+                  ).map(([fid, flabel]) => (
+                    <button
+                      key={fid}
+                      type="button"
+                      onClick={() => {
+                        setFilterMenuOpen(false);
+                        onBatchFilterPages(selectedIdsArray, fid);
+                      }}
+                      className="block w-full rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+                    >
+                      {flabel}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onExtractSelectedPdf(selectedIdsArray)}
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Trích xuất các trang đang chọn thành PDF mới"
+            >
+              <FileDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden md:inline">Xuất PDF</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onDuplicatePages(selectedIdsArray)}
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Nhân bản trang chọn"
+            >
+              <CopyPlus className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Nhân bản</span>
+            </button>
+
+            {selectedCount === 2 && (
+              <button
+                type="button"
+                onClick={() =>
+                  onComposeCccdSelected([selectedIdsArray[0], selectedIdsArray[1]])
+                }
+                className="inline-flex items-center gap-1 rounded-xl bg-indigo-600/10 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-600 hover:text-white dark:bg-indigo-500/20 dark:text-indigo-300 transition"
+                title="Ghép 2 trang đã chọn thành 1 trang A4 CCCD"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Ghép CCCD A4</span>
+              </button>
+            )}
 
             <button
               type="button"
               disabled={batchOcrRunning}
               onClick={() => onOcrPages(selectedIdsArray)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              title="Chạy OCR cho các trang đang chọn"
             >
-              <ScanText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span className="hidden sm:inline">OCR</span>
+              <ScanText className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">OCR</span>
             </button>
 
             <button
               type="button"
               onClick={() => onDeletePages(selectedIdsArray)}
-              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 transition"
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 transition"
               title="Xóa trang chọn (Delete)"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -547,7 +667,10 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
             <button
               type="button"
-              onClick={onClearSelection}
+              onClick={() => {
+                setFilterMenuOpen(false);
+                onClearSelection();
+              }}
               className="rounded-xl p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white transition"
               aria-label="Bỏ chọn"
               title="Bỏ chọn (Esc)"

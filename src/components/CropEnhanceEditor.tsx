@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -10,8 +11,10 @@ import {
   Eye,
   Loader2,
   Maximize2,
+  RefreshCw,
   RotateCcw,
   RotateCw,
+  ShieldAlert,
   Sliders,
   Sparkles,
   Sun,
@@ -24,6 +27,7 @@ import type {
   FilterMode,
   Point2D,
   QuadPoints,
+  RectificationReport,
   RotationAngle,
   ScannerPage,
 } from '../types/scanner';
@@ -34,12 +38,41 @@ import { DEFAULT_FULL_FRAME_QUAD, clamp01, clampQuad } from '../utils/geometry';
 import { BlobImage } from './BlobImage';
 
 const FILTERS: Array<{ id: FilterMode; label: string; desc: string }> = [
-  { id: 'magic-color', label: 'Magic Color', desc: 'Tẩy bóng & làm sáng nền giấy' },
-  { id: 'document-bw', label: 'Văn bản B&W', desc: 'Đen trắng độ tương phản cao' },
-  { id: 'grayscale', label: 'Thang xám', desc: 'Cân bằng sáng CLAHE' },
-  { id: 'sharpen', label: 'Làm nét', desc: 'Tăng sắc nét chữ in' },
-  { id: 'original', label: 'Ảnh gốc', desc: 'Giữ nguyên màu bản chụp' },
+  {
+    id: 'auto-pro',
+    label: 'Tự động (Auto Pro)',
+    desc: 'Phân loại cảnh, khử chói & chống cháy trắng',
+  },
+  {
+    id: 'magic-color',
+    label: 'Tài liệu rõ nét (Magic Color v2)',
+    desc: 'Nền giấy sáng đều, giữ nguyên màu chữ & dấu',
+  },
+  {
+    id: 'original',
+    label: 'Gốc (Đã căn phẳng)',
+    desc: 'Giữ nguyên tông màu ảnh gốc sau cắt phẳng',
+  },
+  {
+    id: 'document-bw',
+    label: 'Đen trắng sắc nét (B&W)',
+    desc: 'Ngưỡng Sauvola cục bộ sắc nét như in laser',
+  },
+  {
+    id: 'grayscale',
+    label: 'Thang xám',
+    desc: 'Cân bằng sáng mềm CIE Lab & CLAHE',
+  },
 ];
+
+const FILTER_SHORT_NAME: Record<FilterMode, string> = {
+  'auto-pro': 'Auto Pro',
+  'magic-color': 'Magic v2',
+  original: 'Gốc',
+  'document-bw': 'B&W',
+  grayscale: 'Thang xám',
+  sharpen: 'Làm nét',
+};
 
 interface CropEnhanceEditorProps {
   page: ScannerPage;
@@ -54,6 +87,37 @@ type DragTarget =
   | { kind: 'corner'; index: number }
   | { kind: 'edge'; index: number; startPt: Point2D; startQuad: QuadPoints };
 
+function buildRectificationBadges(
+  report: RectificationReport | undefined,
+  filter: FilterMode,
+  width: number,
+  height: number
+): string[] {
+  const tags: string[] = [FILTER_SHORT_NAME[filter] ?? 'Auto Pro', `${width}×${height}`];
+  if (!report || !report.autoRectified) return tags;
+  if (report.dewarped) {
+    tags.push('Đã cân phẳng');
+  }
+  if (report.orientationRotated90) {
+    tags.push('Tự xoay 90°');
+  }
+  if (Math.abs(report.deskewAngleDeg) >= 0.35) {
+    tags.push(`Bù nghiêng ${Math.abs(report.deskewAngleDeg).toFixed(1)}°`);
+  }
+  if (report.antiGlareApplied) {
+    tags.push('Khử chói');
+  }
+  if (report.sceneType === 'color_glossy') {
+    tags.push('Màu/Chói');
+  }
+  if (report.snappedPaperLabel) {
+    tags.push(`Chuẩn ${report.snappedPaperLabel}`);
+  } else if (report.trueAspectMethod === 'zhang-he') {
+    tags.push('Tỷ lệ 3D');
+  }
+  return tags;
+}
+
 export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   page,
   pageNumber,
@@ -64,10 +128,16 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
 }) => {
   const [mode, setMode] = useState<'enhance' | 'crop'>('enhance');
   const [corners, setCorners] = useState<QuadPoints>(page.corners);
+  const [autoRectify, setAutoRectify] = useState<boolean>(page.autoRectify ?? true);
+  const [rectification, setRectification] = useState<RectificationReport | undefined>(
+    page.rectification
+  );
   const [filter, setFilter] = useState<FilterMode>(page.filter);
   const [brightness, setBrightness] = useState<number>(page.brightness);
   const [contrast, setContrast] = useState<number>(page.contrast);
+  const [antiGlare, setAntiGlare] = useState<number>(page.antiGlare ?? 50);
   const [rotation, setRotation] = useState<RotationAngle>(page.rotation);
+  const [quickToneOpen, setQuickToneOpen] = useState(false);
   const [zoom, setZoom] = useState<number>(1);
   const [detectionMethod, setDetectionMethod] = useState<DetectionMethod>(
     page.detectionMethod
@@ -84,6 +154,12 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   const [loupePoint, setLoupePoint] = useState<Point2D | null>(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Instant optimistic preview Blob rendered BEFORE IndexedDB write finishes
+  const [livePreviewBlob, setLivePreviewBlob] = useState<Blob | null>(null);
+  const [liveDimensions, setLiveDimensions] = useState<{ w: number; h: number }>({
+    w: page.width,
+    h: page.height,
+  });
 
   const imgBoxRef = useRef<HTMLDivElement | null>(null);
   const originalImgRef = useRef<HTMLImageElement | null>(null);
@@ -96,16 +172,25 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   // Sync editor state when active page switches
   useEffect(() => {
     setCorners(page.corners);
+    setAutoRectify(page.autoRectify ?? true);
+    setRectification(page.rectification);
     setFilter(page.filter);
     setBrightness(page.brightness);
     setContrast(page.contrast);
+    setAntiGlare(page.antiGlare ?? 50);
     setRotation(page.rotation);
     setDetectionMethod(page.detectionMethod);
     setDetectionConfidence(page.detectionConfidence);
     setZoom(1);
     setErrorMsg(null);
     setShowOriginalCompare(false);
+    setLivePreviewBlob(null);
+    setLiveDimensions({ w: page.width, h: page.height });
   }, [page.id]);
+
+  useEffect(() => {
+    setLiveDimensions({ w: page.width, h: page.height });
+  }, [page.width, page.height]);
 
   // Precision 2.5x magnifier loupe while dragging any corner or midpoint handle
   useEffect(() => {
@@ -165,18 +250,22 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   const applyWarpAndEnhance = useCallback(
     async (overrides?: {
       corners?: QuadPoints;
+      autoRectify?: boolean;
       filter?: FilterMode;
       brightness?: number;
       contrast?: number;
+      antiGlare?: number;
       rotation?: RotationAngle;
       detectionMethod?: DetectionMethod;
       detectionConfidence?: number;
     }) => {
       const seq = ++warpSeqRef.current;
       const nextCorners = overrides?.corners ?? corners;
+      const nextAutoRectify = overrides?.autoRectify ?? autoRectify;
       const nextFilter = overrides?.filter ?? filter;
       const nextBrightness = overrides?.brightness ?? brightness;
       const nextContrast = overrides?.contrast ?? contrast;
+      const nextAntiGlare = overrides?.antiGlare ?? antiGlare;
       const nextRotation = overrides?.rotation ?? rotation;
 
       setIsProcessing(true);
@@ -185,21 +274,32 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         const result = await visionClient.warpAndEnhance({
           originalBlob: page.originalBlob,
           corners: nextCorners,
+          autoRectify: nextAutoRectify,
           filter: nextFilter,
           brightness: nextBrightness,
           contrast: nextContrast,
+          antiGlare: nextAntiGlare,
           rotation: nextRotation,
         });
 
         // Ignore stale out-of-order responses from rapid slider drags
         if (seq !== warpSeqRef.current) return;
 
+        // Render high-res processedBlob immediately in UI; persist to IndexedDB asynchronously!
+        setLivePreviewBlob(result.processedBlob);
+        setLiveDimensions({ w: result.width, h: result.height });
         setProcessMs(result.durationMs);
-        await onSavePage(page.id, {
+        setRectification(result.rectification);
+        setIsProcessing(false);
+
+        void onSavePage(page.id, {
           corners: nextCorners,
+          autoRectify: nextAutoRectify,
+          rectification: result.rectification,
           filter: nextFilter,
           brightness: nextBrightness,
           contrast: nextContrast,
+          antiGlare: nextAntiGlare,
           rotation: nextRotation,
           detectionMethod: overrides?.detectionMethod ?? detectionMethod,
           detectionConfidence: overrides?.detectionConfidence ?? detectionConfidence,
@@ -222,9 +322,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
       page.id,
       page.originalBlob,
       corners,
+      autoRectify,
       filter,
       brightness,
       contrast,
+      antiGlare,
       rotation,
       detectionMethod,
       detectionConfidence,
@@ -234,10 +336,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
 
   // Performance Guardrail: 120ms debounce + rAF before sending slider changes to Vision Worker
   const debouncedToneApply = useDebouncedRafCallback(
-    (nextBrightness: number, nextContrast: number) => {
+    (nextBrightness: number, nextContrast: number, nextAntiGlare: number) => {
       void applyWarpAndEnhance({
         brightness: nextBrightness,
         contrast: nextContrast,
+        antiGlare: nextAntiGlare,
       });
     },
     120
@@ -245,12 +348,48 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
 
   const handleBrightnessChange = (val: number) => {
     setBrightness(val);
-    debouncedToneApply.trigger(val, contrast);
+    debouncedToneApply.trigger(val, contrast, antiGlare);
   };
 
   const handleContrastChange = (val: number) => {
     setContrast(val);
-    debouncedToneApply.trigger(brightness, val);
+    debouncedToneApply.trigger(brightness, val, antiGlare);
+  };
+
+  const handleAntiGlareChange = (val: number) => {
+    setAntiGlare(val);
+    debouncedToneApply.trigger(brightness, contrast, val);
+  };
+
+  const handleReprocessFromOriginal = async () => {
+    setIsDetecting(true);
+    setErrorMsg(null);
+    try {
+      const result = await visionClient.detectCorners(page.originalBlob, useOnnx);
+      setCorners(result.corners);
+      setDetectionMethod(result.method);
+      setDetectionConfidence(result.confidence);
+      setDetectMs(result.durationMs);
+      setAutoRectify(true);
+      setFilter('auto-pro');
+      setBrightness(0);
+      setContrast(0);
+      setAntiGlare(50);
+      await applyWarpAndEnhance({
+        corners: result.corners,
+        autoRectify: true,
+        filter: 'auto-pro',
+        brightness: 0,
+        contrast: 0,
+        antiGlare: 50,
+        detectionMethod: result.method,
+        detectionConfidence: result.confidence,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không thể xử lý lại trang từ ảnh gốc.');
+    } finally {
+      setIsDetecting(false);
+    }
   };
 
   const handleAutoDetect = async () => {
@@ -399,8 +538,79 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     return onLeftHalf ? 'right-4 top-4' : 'left-4 top-4';
   })();
 
+  const handleToggleAutoRectify = () => {
+    const next = !autoRectify;
+    setAutoRectify(next);
+    void applyWarpAndEnhance({ autoRectify: next });
+  };
+
+  const origW = page.originalWidth || page.width;
+  const origH = page.originalHeight || page.height;
+  const isLegacyLowResOriginal = Math.max(origW, origH) > 0 && Math.max(origW, origH) < 500;
+
+  const rectificationBadges = buildRectificationBadges(
+    rectification,
+    filter,
+    liveDimensions.w,
+    liveDimensions.h
+  );
+
   const renderInspectorControls = () => (
     <div className="space-y-5">
+      {isLegacyLowResOriginal && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-[11px] text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200 space-y-1">
+          <div className="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>Ảnh gốc lưu cũ quá nhỏ ({origW}×{origH}px)</span>
+          </div>
+          <p className="leading-relaxed opacity-90">
+            Trang này có `originalBlob` dưới 500px từ phiên bản cũ. Hãy tải lại tệp ảnh gốc mới
+            để đạt độ nét Flatbed v4 (2800px) thay vì bấm Xử lý lại.
+          </p>
+        </div>
+      )}
+
+      {/* Zero-Touch Auto-Flattening Single Toggle + AI Correction Badge */}
+      <div className="rounded-xl border border-zinc-200/90 bg-zinc-50/90 p-3 space-y-2 dark:border-zinc-800 dark:bg-zinc-900/70">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              Tự căn phẳng: {autoRectify ? 'Bật' : 'Tắt'}
+            </div>
+            <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+              Tỷ lệ 3D · Phẳng cong · Bù nghiêng
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoRectify}
+            disabled={isProcessing}
+            onClick={handleToggleAutoRectify}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+              autoRectify ? 'bg-indigo-600' : 'bg-zinc-300 dark:bg-zinc-700'
+            }`}
+            aria-label="Bật hoặc tắt tự căn phẳng AI"
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                autoRectify ? 'translate-x-4.5' : 'translate-x-1'
+              }`}
+              style={{ transform: autoRectify ? 'translateX(18px)' : 'translateX(3px)' }}
+            />
+          </button>
+        </div>
+
+        {autoRectify && rectificationBadges.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300 tabular-nums">
+            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-600/10 px-2 py-0.5 dark:bg-indigo-500/20">
+              <Sparkles className="h-2.5 w-2.5 shrink-0" />
+              {rectificationBadges.join(' · ')}
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* Perspective Controls */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between">
@@ -435,6 +645,17 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
             Toàn khung
           </button>
         </div>
+
+        <button
+          type="button"
+          disabled={isDetecting || isProcessing}
+          onClick={() => void handleReprocessFromOriginal()}
+          className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 dark:border-indigo-500/30 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-950/70 transition"
+          title="Chạy lại toàn bộ Vision Engine v3 (dò 4 góc + cắt full-res + cân phẳng + Auto Pro) từ ảnh gốc"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Xử lý lại trang từ ảnh gốc (v3)
+        </button>
 
         {mode === 'crop' && (
           <button
@@ -487,21 +708,22 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         </div>
       </div>
 
-      {/* Tone Sliders (120ms debounced + rAF) */}
+      {/* Tone & Anti-Glare Sliders (120ms debounced + rAF) */}
       <div className="space-y-3 border-t border-zinc-200/80 pt-4 dark:border-zinc-800">
         <div className="flex items-center justify-between">
           <h3 className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
             <Sliders className="h-3.5 w-3.5" />
-            Ánh sáng & Tương phản
+            Ánh sáng & Khử chói
           </h3>
-          {(brightness !== 0 || contrast !== 0) && (
+          {(brightness !== 0 || contrast !== 0 || antiGlare !== 50) && (
             <button
               type="button"
               onClick={() => {
                 debouncedToneApply.cancel();
                 setBrightness(0);
                 setContrast(0);
-                void applyWarpAndEnhance({ brightness: 0, contrast: 0 });
+                setAntiGlare(50);
+                void applyWarpAndEnhance({ brightness: 0, contrast: 0, antiGlare: 50 });
               }}
               className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400"
             >
@@ -534,7 +756,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
           <div className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
             <span className="inline-flex items-center gap-1.5">
               <Contrast className="h-3.5 w-3.5 text-zinc-400" />
-              Độ tương phản
+              Tương phản
             </span>
             <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
               {contrast > 0 ? `+${contrast}` : contrast}
@@ -549,14 +771,40 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
             className="w-full accent-indigo-600"
           />
         </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-xs text-zinc-700 dark:text-zinc-300">
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 text-zinc-400" />
+              Khử chói (Anti-Glare)
+            </span>
+            <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+              {antiGlare}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={antiGlare}
+            onChange={(e) => handleAntiGlareChange(Number(e.target.value))}
+            className="w-full accent-indigo-600"
+          />
+        </div>
       </div>
 
       {/* Document Info Summary */}
       <div className="border-t border-zinc-200/80 pt-3.5 text-[11px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400 space-y-1 tabular-nums">
         <div className="flex justify-between">
+          <span>Ảnh gốc lưu trữ</span>
+          <span className="font-medium text-zinc-800 dark:text-zinc-200">
+            {origW} × {origH} px
+          </span>
+        </div>
+        <div className="flex justify-between">
           <span>Kích thước đầu ra</span>
           <span className="font-medium text-zinc-800 dark:text-zinc-200">
-            {page.width} × {page.height} px
+            {liveDimensions.w} × {liveDimensions.h} px
           </span>
         </div>
         <div className="flex justify-between">
@@ -712,7 +960,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
               className="transition-transform duration-150"
             >
               <BlobImage
-                blob={showOriginalCompare ? page.originalBlob : page.processedBlob}
+                blob={
+                  showOriginalCompare
+                    ? page.originalBlob
+                    : (livePreviewBlob ?? page.processedBlob)
+                }
                 alt={showOriginalCompare ? 'Ảnh gốc' : 'Bản quét đã xử lý'}
                 className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
@@ -730,6 +982,16 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
               <span className="rounded-full bg-zinc-900/85 px-2 py-0.5 text-[10px] font-semibold text-white tabular-nums backdrop-blur-sm">
                 2.5×
               </span>
+            </div>
+          )}
+
+          {/* Compact AI Auto-Rectification Summary Badge (Top-Left of Document Stage) */}
+          {mode === 'enhance' && autoRectify && rectificationBadges.length > 0 && !isProcessing && (
+            <div className="pointer-events-none absolute top-3.5 left-3.5 z-10 max-w-[calc(100%-2rem)]">
+              <div className="studio-glass inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 tabular-nums">
+                <Sparkles className="h-3 w-3 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                <span className="truncate">{rectificationBadges.join(' · ')}</span>
+              </div>
             </div>
           )}
 
@@ -799,10 +1061,71 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
               <RotateCw className="h-4 w-4" />
             </button>
 
-            {/* Zoom Controls (Enhance Mode) */}
+            {/* Zoom & Quick Tone Popover Controls (Enhance Mode) */}
             {mode === 'enhance' && (
               <>
                 <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setQuickToneOpen((v) => !v)}
+                    className={`hidden lg:inline-flex items-center gap-1 rounded-xl px-2 py-1.5 font-medium transition ${
+                      quickToneOpen
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
+                    }`}
+                    title="Chỉnh nhanh Độ sáng, Tương phản & Khử chói"
+                  >
+                    <Sliders className="h-3.5 w-3.5" />
+                    <span>Tinh chỉnh</span>
+                  </button>
+                  {quickToneOpen && (
+                    <div className="studio-glass absolute bottom-full left-1/2 mb-2.5 w-64 -translate-x-1/2 p-3.5 space-y-2.5 shadow-xl text-left">
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular-nums">
+                          <span>Độ sáng</span>
+                          <span className="font-mono">{brightness > 0 ? `+${brightness}` : brightness}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          value={brightness}
+                          onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+                          className="w-full accent-indigo-600"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular-nums">
+                          <span>Tương phản</span>
+                          <span className="font-mono">{contrast > 0 ? `+${contrast}` : contrast}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-50}
+                          max={50}
+                          value={contrast}
+                          onChange={(e) => handleContrastChange(Number(e.target.value))}
+                          className="w-full accent-indigo-600"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular-nums">
+                          <span>Khử chói (Anti-Glare)</span>
+                          <span className="font-mono">{antiGlare}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          value={antiGlare}
+                          onChange={(e) => handleAntiGlareChange(Number(e.target.value))}
+                          className="w-full accent-indigo-600"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() =>

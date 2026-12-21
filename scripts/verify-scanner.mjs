@@ -6,14 +6,42 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as ort from 'onnxruntime-web/wasm';
-import { PDFDocument, degrees, rgb } from 'pdf-lib';
+import { PDFDocument, degrees, rgb } from '@cantoo/pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
+import JSZip from 'jszip';
 import { Document, ImageRun, Packer, Paragraph, TextRun } from 'docx';
+import { buildSplitPlan } from '../src/utils/pageRanges.ts';
+import {
+  stripVietnameseDiacritics,
+  suggestDocumentTitleFromOcr,
+} from '../src/utils/autoName.ts';
+import {
+  detectTextOrientation90,
+  scoreOcrPass,
+} from '../src/workers/ocr/autoOrient.ts';
 import { MatScope } from '../src/workers/vision/cvTypes.ts';
 import { OpenCvDocDetector } from '../src/workers/vision/OpenCvDocDetector.ts';
 import { OnnxDocDetector, probabilityMap } from '../src/workers/vision/OnnxDocDetector.ts';
 import { recoverQuadFromPolygon } from '../src/workers/vision/quadRecovery.ts';
 import { computeLaplacianSharpness } from '../src/workers/vision/sharpness.ts';
+import {
+  assertNormalizedQuad,
+  computeTrueWarpDimensions,
+  estimateTrueAspectRatio,
+} from '../src/core/geometry.ts';
+import {
+  applyImageFilterV3,
+  classifyPageScene,
+} from '../src/core/imageFilters.ts';
+import { refineCornersSubPixel } from '../src/workers/vision/cornerRefiner.ts';
+import { autoDewarpSurface } from '../src/workers/vision/dewarp.ts';
+import {
+  autoOrientAndFineDeskew,
+  measureSelfVerifiedDeskewAngle,
+  smartTrimResidualBorders,
+} from '../src/workers/vision/deskew.ts';
+import { executeSinglePassGeometry } from '../src/workers/vision/singlePassWarp.ts';
+import { flattenIlluminationChannel } from '../src/workers/vision/illumination.ts';
 import { QuadEmaSmoother } from '../src/utils/quadSmoother.ts';
 import { AutoCaptureController } from '../src/utils/autoCapture.ts';
 import { THUMBNAIL_LONG_EDGE, maxCornerDelta } from '../src/utils/geometry.ts';
@@ -21,7 +49,7 @@ import { THUMBNAIL_LONG_EDGE, maxCornerDelta } from '../src/utils/geometry.ts';
 const root = process.cwd();
 
 async function verifyDistAndPwaAssets() {
-  console.log('\n[1/9] Verifying built dist/ & Offline PWA precache assets...');
+  console.log('\n[1/14] Verifying built dist/, Workbox precache & Lazy-Load OCR runtime caching...');
   const requiredFiles = [
     'dist/index.html',
     'dist/sw.js',
@@ -51,10 +79,15 @@ async function verifyDistAndPwaAssets() {
   const swText = fs.readFileSync(path.join(root, 'dist/sw.js'), 'utf8');
   assert.ok(swText.includes('docaligner-lcnet100.onnx'), 'SW precache missing ONNX model');
   assert.ok(swText.includes('Roboto-Regular.ttf'), 'SW precache missing Roboto-Regular.ttf');
-  assert.ok(swText.includes('vie.traineddata.gz'), 'SW precache missing vie.traineddata.gz');
-  assert.ok(swText.includes('eng.traineddata.gz'), 'SW precache missing eng.traineddata.gz');
   assert.ok(swText.includes('opencv.js'), 'SW precache missing opencv.js');
-  console.log('  PASS: All 16 critical offline assets exist and are precached in dist/sw.js');
+  assert.ok(swText.includes('tesseract-core-simd-lstm.wasm.js'), 'SW precache missing Tesseract WASM');
+  // Stage 4 Lazy-Load OCR: traineddata packs must NOT be eagerly precached,
+  // and MUST be served via Workbox CacheFirst runtime caching (`scanner-ocr-tessdata-v1`).
+  assert.ok(!swText.includes('vie.traineddata.gz'), 'SW should lazy-load vie.traineddata.gz via runtimeCaching, not precache');
+  assert.ok(!swText.includes('eng.traineddata.gz'), 'SW should lazy-load eng.traineddata.gz via runtimeCaching, not precache');
+  assert.ok(swText.includes('scanner-ocr-tessdata-v1'), 'SW missing scanner-ocr-tessdata-v1 runtime cache');
+  assert.ok(swText.includes('CacheFirst'), 'SW missing CacheFirst strategy for OCR runtime caching');
+  console.log('  PASS: All 16 offline assets exist; App Shell/Font/WASM precached & OCR tessdata configured for Lazy-Load CacheFirst runtime caching.');
 }
 
 async function verifyHardEngineeringRules() {
@@ -272,7 +305,7 @@ async function verifyVietnamesePdfAndDocxExport() {
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.registerFontkit(fontkit);
-  const viFont = await pdfDoc.embedFont(fontBytes, { subset: true });
+  const viFont = await pdfDoc.embedFont(fontBytes, { subset: false });
   const img = await pdfDoc.embedPng(iconPng);
 
   const page = pdfDoc.addPage([595.28, 841.89]);
@@ -725,6 +758,901 @@ async function verifyMultiStrategyAccuracyRecoveryAndZeroLeaks(cv) {
   }
 }
 
+async function verifyStage26True3DAutoFlatteningAndZeroLeaks(cv) {
+  console.log('\n[12/12] Verifying Stage 2.6 Zero-Touch Auto-Flattening (Zhang & He 3D, Dewarp, Auto-90°, Fine Deskew, Illumination) & Zero Mat Leaks...');
+
+  // 1. Zhang & He (2007) True 3D Aspect Ratio Recovery via real pinhole camera projection
+  function projectRect3D(rectW, rectH, f, pitchDeg, yawDeg, distZ, imgW, imgH) {
+    const pitch = (pitchDeg * Math.PI) / 180;
+    const yaw = (yawDeg * Math.PI) / 180;
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const pts3d = [
+      [-rectW / 2, -rectH / 2, 0],
+      [rectW / 2, -rectH / 2, 0],
+      [rectW / 2, rectH / 2, 0],
+      [-rectW / 2, rectH / 2, 0],
+    ];
+    return pts3d.map(([x, y, z]) => {
+      // Pitch around X, then yaw around Y
+      const y1 = y * cp - z * sp;
+      const z1 = y * sp + z * cp;
+      const x2 = x * cy + z1 * sy;
+      const z2 = -x * sy + z1 * cy + distZ;
+      return {
+        x: (f * (x2 / z2) + imgW / 2) / imgW,
+        y: (f * (y1 / z2) + imgH / 2) / imgH,
+      };
+    });
+  }
+
+  // Oblique A4 shot (38° pitch + 12° yaw): naive 2D aspect is heavily squashed (~0.90), true is 0.7071
+  const a4Quad = projectRect3D(210, 297, 1200, 38, 12, 520, 1200, 1600);
+  const estA4 = estimateTrueAspectRatio(a4Quad, 1200, 1600);
+  assert.equal(estA4.method, 'zhang-he');
+  assert.ok(
+    Math.abs(estA4.ratio - 210 / 297) < 0.015,
+    `Zhang & He A4 ratio error too high: ${estA4.ratio} vs ${(210 / 297).toFixed(4)}`
+  );
+  const dimsA4 = computeTrueWarpDimensions(a4Quad, 1200, 1600, 2400, { snap: true });
+  assert.equal(dimsA4.snappedTo?.id, 'a4-portrait');
+
+  // Long receipt (ratio 0.36) outside ±8% must NOT snap to standard paper
+  const receiptQuad = projectRect3D(90, 250, 1200, 30, 8, 520, 1200, 1600);
+  const dimsReceipt = computeTrueWarpDimensions(receiptQuad, 1200, 1600, 2400, { snap: true });
+  assert.equal(dimsReceipt.snappedTo, null, 'Long receipt should preserve true 3D ratio without snapping');
+  assert.ok(Math.abs(dimsReceipt.realRatio - 90 / 250) < 0.02);
+
+  // Oblique CCCD card (85.6 x 53.98) snaps to id1-landscape
+  const cccdQuad = projectRect3D(85.6, 53.98, 1200, 32, 10, 220, 1200, 1600);
+  const dimsCccd = computeTrueWarpDimensions(cccdQuad, 1200, 1600, 2400, { snap: true });
+  assert.equal(dimsCccd.snappedTo?.id, 'id1-landscape');
+
+  // 2. Auto Surface Dewarping: skips flat sheet, flattens bowed book page
+  const W = 600;
+  const H = 800;
+  const testScope = new MatScope();
+  try {
+    const makeTextPage = (bowAmpPx) => {
+      const mat = testScope.track(new cv.Mat(H, W, cv.CV_8UC4, new cv.Scalar(245, 245, 245, 255)));
+      const d = mat.data;
+      for (let line = 0; line < 11; line++) {
+        const baseY = 110 + line * 55;
+        for (let x = 70; x < W - 70; x++) {
+          // Segmented word-like ink strokes
+          if (x % 38 >= 31) continue;
+          const u = (x - 70) / (W - 140); // 0..1
+          // Parabolic downward bow peaking at center u=0.5
+          const dy = Math.round(bowAmpPx * 4 * u * (1 - u));
+          const cy = baseY + dy;
+          for (let oy = -4; oy <= 4; oy++) {
+            const py = cy + oy;
+            if (py >= 0 && py < H) {
+              const idx = (py * W + x) * 4;
+              d[idx] = 24;
+              d[idx + 1] = 24;
+              d[idx + 2] = 24;
+              d[idx + 3] = 255;
+            }
+          }
+        }
+      }
+      return mat;
+    };
+
+    const flatMat = makeTextPage(0);
+    const flatRes = autoDewarpSurface(cv, flatMat, testScope);
+    assert.equal(flatRes.applied, false, 'Flat page should skip cv.remap');
+
+    const curvedMat = makeTextPage(24);
+    const curvedRes = autoDewarpSurface(cv, curvedMat, testScope);
+    assert.equal(curvedRes.applied, true, 'Curved 24px bowed page must trigger cv.remap dewarping');
+    assert.ok(curvedRes.maxBowPx >= 15, `Expected detected bow >= 15px, got ${curvedRes.maxBowPx}`);
+
+    // Verify second pass on dewarped output sees a flattened sheet!
+    const afterDewarp = autoDewarpSurface(cv, curvedRes.mat, testScope);
+    assert.equal(afterDewarp.applied, false, `Dewarped sheet still reported bow=${afterDewarp.maxBowPx}px`);
+
+    // 3. Auto-Orientation 90° on sideways photographed text
+    const sideways = testScope.track(new cv.Mat());
+    cv.rotate(flatMat, sideways, cv.ROTATE_90_COUNTERCLOCKWISE);
+    const orientRes = autoOrientAndFineDeskew(cv, sideways, testScope);
+    assert.equal(orientRes.orientationRotated90, true, 'Sideways text must trigger auto 90° rotation');
+    assert.equal(orientRes.mat.cols, W);
+    assert.equal(orientRes.mat.rows, H);
+
+    // 4. Fine Deskew (-10° .. +10°) on a +4.5° tilted document
+    const tilted = testScope.track(new cv.Mat());
+    const rotM = testScope.track(cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), -4.5, 1.0));
+    cv.warpAffine(flatMat, tilted, rotM, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+    const deskewRes = autoOrientAndFineDeskew(cv, tilted, testScope);
+    assert.ok(
+      Math.abs(deskewRes.deskewAngleDeg - 4.5) <= 0.7,
+      `Expected deskew ~4.5°, got ${deskewRes.deskewAngleDeg}°`
+    );
+    assert.equal(deskewRes.marginTrimmed, true, 'Fine deskew should apply safe 1–1.5% border trim');
+
+    // Verify residual skew on already-deskewed output is < 0.6°
+    const reDeskew = autoOrientAndFineDeskew(cv, deskewRes.mat, testScope);
+    assert.ok(
+      Math.abs(reDeskew.deskewAngleDeg) <= 0.6,
+      `Residual skew after deskew too large: ${reDeskew.deskewAngleDeg}°`
+    );
+
+    // 5. Flatbed Illumination Flattening (removes strong curved book-spine shadow)
+    const shadowedL = testScope.track(new cv.Mat(400, 320, cv.CV_8UC1));
+    for (let y = 0; y < 400; y++) {
+      for (let x = 0; x < 320; x++) {
+        // Dark spine shadow on left (95) smoothly brightening to right (235)
+        const bgVal = Math.round(95 + (140 * x) / 319);
+        const isInk = y > 60 && y < 340 && y % 28 < 4 && x > 40 && x < 280;
+        shadowedL.data[y * 320 + x] = isInk ? Math.round(bgVal * 0.18) : bgVal;
+      }
+    }
+    const flatL = flattenIlluminationChannel(cv, shadowedL, testScope, 248);
+    // Compare blank background bands on far left (x=20) vs far right (x=300)
+    const leftBg = flatL.data[200 * 320 + 20];
+    const rightBg = flatL.data[200 * 320 + 300];
+    assert.ok(
+      Math.abs(leftBg - rightBg) <= 15 && leftBg >= 225,
+      `Illumination flattening failed: left=${leftBg}, right=${rightBg}`
+    );
+
+    // 6. Verify Editor toggle + AI correction badge presence
+    const cropSrc = fs.readFileSync(path.join(root, 'src/components/CropEnhanceEditor.tsx'), 'utf8');
+    assert.ok(cropSrc.includes('Tự căn phẳng:'), 'Editor missing Auto-Rectify toggle');
+    assert.ok(cropSrc.includes('buildRectificationBadges'), 'Editor missing AI correction badge');
+
+    console.log(
+      `  PASS: Zhang&He A4 ratio=${estA4.ratio.toFixed(4)} (naive=${dimsA4.naiveRatio.toFixed(3)} -> snap=${dimsA4.snappedTo.label}), Dewarp 24px bow->flat, Auto-90° OK, Deskew +4.5°->${deskewRes.deskewAngleDeg}° (resid ${reDeskew.deskewAngleDeg}°), Shadow L ${leftBg}/${rightBg}.`
+    );
+  } finally {
+    testScope.dispose();
+  }
+
+  assert.equal(MatScope.liveCount, 0, `OpenCV cv.Mat leak after Stage 2.6! liveCount=${MatScope.liveCount}`);
+}
+
+async function verifyStage3ProPdfStudioAndEncryption() {
+  console.log('\n[13/13] Verifying Stage 3 Pro PDF Studio (@cantoo/pdf-lib AES-256, Split Ranges + JSZip, True Pixel Redaction, Signatures & Bulk Actions)...');
+
+  // 1. Page range parser: custom ranges, every-N, single-pages, error validation
+  const r1 = buildSplitPlan('ranges', 12, { rangesText: '1-3, 5, 8-12' });
+  assert.equal(r1.error, null);
+  assert.equal(r1.parts.length, 3);
+  assert.deepEqual(r1.parts[0].indices, [0, 1, 2]);
+  assert.deepEqual(r1.parts[1].indices, [4]);
+  assert.deepEqual(r1.parts[2].indices, [7, 8, 9, 10, 11]);
+
+  const r2 = buildSplitPlan('every-n', 5, { everyN: 2 });
+  assert.equal(r2.error, null);
+  assert.equal(r2.parts.length, 3);
+  assert.deepEqual(r2.parts[2].indices, [4]);
+
+  const r3 = buildSplitPlan('single-pages', 4, {});
+  assert.equal(r3.parts.length, 4);
+
+  const rErr = buildSplitPlan('ranges', 5, { rangesText: '1-8' });
+  assert.ok(rErr.error !== null, 'Out-of-bounds page range must return error');
+
+  // 2. Real AES-256 encryption + Vietnamese Unicode fontkit + metadata scrub via @cantoo/pdf-lib
+  const fontBytes = fs.readFileSync(path.join(root, 'public/fonts/Roboto-Regular.ttf'));
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.registerFontkit(fontkit);
+  const viFont = await pdfDoc.embedFont(fontBytes, { subset: false });
+  pdfDoc.setTitle('');
+  pdfDoc.setAuthor('');
+  pdfDoc.setCreator('');
+  pdfDoc.setProducer('');
+
+  const page = pdfDoc.addPage([595.28, 841.89]);
+  page.drawText('CHỈ DÙNG ĐỂ ĐỐI CHIẾU HỒ SƠ — Trang 1/3', {
+    x: 50,
+    y: 780,
+    size: 13,
+    font: viFont,
+    color: rgb(0.15, 0.15, 0.2),
+  });
+  pdfDoc.encrypt({
+    userPassword: 'scan2026',
+    ownerPassword: 'owner2026',
+    permissions: {
+      printing: false,
+      copying: false,
+      modifying: false,
+    },
+  });
+  const encBytes = await pdfDoc.save();
+  const encBuf = Buffer.from(encBytes);
+  assert.ok(encBuf.includes('/Encrypt'), 'Encrypted PDF missing /Encrypt dictionary');
+
+  // Verify encrypted PDF rejects loading without password & succeeds WITH password
+  let threwWithoutPwd = false;
+  try {
+    await PDFDocument.load(encBytes);
+  } catch {
+    threwWithoutPwd = true;
+  }
+  assert.equal(threwWithoutPwd, true, 'Encrypted PDF should reject opening without password');
+  const unlocked = await PDFDocument.load(encBytes, { password: 'scan2026' });
+  assert.equal(unlocked.getPageCount(), 1);
+
+  // 3. Real JSZip packaging verification for Split PDFs
+  const zip = new JSZip();
+  zip.file('doc-phan-01.pdf', encBytes);
+  zip.file('doc-phan-02.pdf', encBytes);
+  const zipArr = await zip.generateAsync({ type: 'uint8array' });
+  const reloaded = await JSZip.loadAsync(zipArr);
+  assert.equal(Object.keys(reloaded.files).length, 2);
+  const extracted = await reloaded.files['doc-phan-01.pdf'].async('uint8array');
+  assert.equal(Buffer.from(extracted.slice(0, 5)).toString('ascii'), '%PDF-');
+
+  // 4. Audit Stage 3 source modules for real implementation compliance
+  const expWorker = fs.readFileSync(path.join(root, 'src/workers/export.worker.ts'), 'utf8');
+  assert.ok(expWorker.includes("from '@cantoo/pdf-lib'"), 'export.worker.ts must use @cantoo/pdf-lib');
+  assert.ok(expWorker.includes('wordOverlapsRedaction'), 'Missing OCR redaction stripping');
+  assert.ok(expWorker.includes('pdfDoc.encrypt('), 'Missing real @cantoo/pdf-lib encrypt()');
+  assert.ok(expWorker.includes('watermarkTiled'), 'Missing tiled diagonal watermark');
+  assert.ok(expWorker.includes('skipCoverPage'), 'Missing skipCoverPage support');
+  assert.ok(expWorker.includes('JSZip'), 'Missing JSZip packaging');
+
+  const sigModal = fs.readFileSync(path.join(root, 'src/components/SignaturePadModal.tsx'), 'utf8');
+  assert.ok(sigModal.includes('quadraticCurveTo'), 'SignaturePad missing Bezier smoothing');
+  assert.ok(sigModal.includes('effectiveLuma >= bgThreshold'), 'SignaturePad missing white-paper background removal');
+
+  const gridSrc = fs.readFileSync(path.join(root, 'src/components/PageGrid.tsx'), 'utf8');
+  assert.ok(gridSrc.includes('onBatchFilterPages') && gridSrc.includes('onExtractSelectedPdf') && gridSrc.includes('onDuplicatePages'), 'PageGrid missing Stage 3 bulk actions');
+
+  console.log(
+    `  PASS: @cantoo/pdf-lib AES-256 verified (${encBytes.length}B, locks without password & unlocks with password), Split ranges + JSZip verified, True Pixel Redaction, Signatures & Bulk Actions verified.`
+  );
+}
+
+async function verifyStage4OfflineOcrSplitPaneAndPwa() {
+  console.log('\n[14/14] Verifying Stage 4 Offline OCR Pro (Auto-Naming, Auto-Orient 90°/180°, Lazy Cache, Resizable Split-Pane, Find & Replace, PWA & Backup/Restore)...');
+
+  // 1. Smart Auto-Naming (Vietnamese diacritics + boilerplate skip + YYYY-MM-DD_ prefix)
+  const fixedDate = new Date(2026, 11, 21); // 2026-12-21
+  assert.equal(stripVietnameseDiacritics('Độc lập - Tự do - Hạnh phúc'), 'Doc lap - Tu do - Hanh phuc');
+
+  const officialDoc = [
+    'CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM',
+    'Độc lập - Tự do - Hạnh phúc',
+    'HỢP ĐỒNG LAO ĐỘNG KHÔNG XÁC ĐỊNH THỜI HẠN',
+    'Hôm nay, ngày 21 tháng 12 năm 2026...',
+  ].join('\n');
+  const sugOfficial = suggestDocumentTitleFromOcr(officialDoc, fixedDate);
+  assert.ok(sugOfficial !== null);
+  assert.equal(sugOfficial.fileName, '2026-12-21_hop-dong-lao-dong-khong-xac-dinh-thoi-han');
+
+  const noisyReceipt = [
+    '--- 00123 / 2026 ---',
+    'HÓA ĐƠN GIÁ TRỊ GIA TĂNG',
+    'Tổng tiền thanh toán: 1.500.000đ',
+  ].join('\n');
+  const sugReceipt = suggestDocumentTitleFromOcr(noisyReceipt, fixedDate);
+  assert.ok(sugReceipt !== null);
+  assert.equal(sugReceipt.fileName, '2026-12-21_hoa-don-gia-tri-gia-tang');
+
+  // 2. Pure algorithmic Auto-Orientation 90° detector (Horizontal vs Sideways text lines)
+  const W = 320;
+  const H = 420;
+  const uprightGray = new Uint8Array(W * H).fill(245);
+  for (let line = 0; line < 10; line++) {
+    const yStart = 40 + line * 34;
+    for (let y = yStart; y < yStart + 7; y++) {
+      for (let x = 35; x < W - 35; x++) {
+        if (x % 24 < 18) uprightGray[y * W + x] = 28;
+      }
+    }
+  }
+  const upMetrics = detectTextOrientation90(uprightGray, W, H);
+  assert.equal(upMetrics.isSideways, false, `Upright page falsely flagged sideways: ratio=${upMetrics.verticalToHorizontalRatio}`);
+
+  // Rotate uprightGray 90° clockwise into (H x W) sidewaysGray
+  const sidewaysGray = new Uint8Array(W * H).fill(245);
+  const sW = H;
+  const sH = W;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const nx = H - 1 - y;
+      const ny = x;
+      sidewaysGray[ny * sW + nx] = uprightGray[y * W + x];
+    }
+  }
+  const sideMetrics = detectTextOrientation90(sidewaysGray, sW, sH);
+  assert.equal(sideMetrics.isSideways, true, `Sideways 90° page not detected: ratio=${sideMetrics.verticalToHorizontalRatio}`);
+
+  // Verify OCR orientation pass scorer prefers high-confidence readable text over upside-down gibberish
+  const goodScore = scoreOcrPass(88, [
+    { text: 'Cộng', confidence: 91 },
+    { text: 'hòa', confidence: 86 },
+    { text: 'Việt', confidence: 92 },
+    { text: 'Nam', confidence: 90 },
+  ]);
+  const badScore = scoreOcrPass(28, [
+    { text: 'v', confidence: 20 },
+    { text: 'l/', confidence: 22 },
+  ]);
+  assert.ok(goodScore > badScore * 3, 'scoreOcrPass did not clearly separate upright vs inverted OCR');
+
+  // 3. Offline Backup & Restore .zip binary structure round-trip
+  const backupZip = new JSZip();
+  const sampleImgBytes = fs.readFileSync(path.join(root, 'public/icons/icon-192.png'));
+  backupZip.file('blobs/pages/pg_1-orig.png', sampleImgBytes);
+  backupZip.file('blobs/pages/pg_1-proc.png', sampleImgBytes);
+  backupZip.file('blobs/pages/pg_1-thumb.png', sampleImgBytes);
+  backupZip.file(
+    'manifest.json',
+    JSON.stringify({
+      format: 'i-love-scan-backup',
+      schemaVersion: 1,
+      exportedAt: Date.now(),
+      documents: [{ id: 'doc_1', title: sugOfficial.fileName, createdAt: 1, updatedAt: 1 }],
+      pages: [
+        {
+          id: 'pg_1',
+          documentId: 'doc_1',
+          order: 0,
+          originalPath: 'blobs/pages/pg_1-orig.png',
+          originalType: 'image/png',
+          processedPath: 'blobs/pages/pg_1-proc.png',
+          processedType: 'image/png',
+          thumbnailPath: 'blobs/pages/pg_1-thumb.png',
+          thumbnailType: 'image/png',
+        },
+      ],
+      signatures: [],
+    })
+  );
+  const packed = await backupZip.generateAsync({ type: 'uint8array' });
+  const unpacked = await JSZip.loadAsync(packed);
+  const parsedManifest = JSON.parse(await unpacked.file('manifest.json').async('string'));
+  assert.equal(parsedManifest.format, 'i-love-scan-backup');
+  assert.equal(parsedManifest.documents[0].title, '2026-12-21_hop-dong-lao-dong-khong-xac-dinh-thoi-han');
+  const restoredBin = await unpacked.file('blobs/pages/pg_1-proc.png').async('uint8array');
+  assert.equal(restoredBin.byteLength, sampleImgBytes.byteLength);
+
+  // 4. Audit Stage 4 UI, Worker & PWA integration
+  const ocrWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/ocr.worker.ts'), 'utf8');
+  assert.ok(ocrWorkerSrc.includes('ensureLanguagePacksCached'), 'ocr.worker.ts missing lazy-load Cache Storage loader');
+  assert.ok(ocrWorkerSrc.includes('scanner-ocr-tessdata-v1'), 'ocr.worker.ts missing scanner-ocr-tessdata-v1 cache name');
+  assert.ok(ocrWorkerSrc.includes('analyzeBitmapSideways'), 'ocr.worker.ts missing auto-orientation');
+
+  const ocrUiSrc = fs.readFileSync(path.join(root, 'src/components/OcrSplitView.tsx'), 'utf8');
+  assert.ok(ocrUiSrc.includes('role="separator"') && ocrUiSrc.includes('splitPercent'), 'OcrSplitView missing desktop resizable split-pane');
+  assert.ok(ocrUiSrc.includes('handleReplaceAll') && ocrUiSrc.includes('Tìm & Thay thế'), 'OcrSplitView missing Find & Replace');
+  assert.ok(ocrUiSrc.includes('suggestDocumentTitleFromOcr'), 'OcrSplitView missing Smart Auto-Naming banner');
+
+  const expWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/export.worker.ts'), 'utf8');
+  assert.ok(expWorkerSrc.includes('groupOcrTextIntoParagraphs'), 'export.worker.ts missing Word paragraph grouping');
+  assert.ok(expWorkerSrc.includes("await import('docx')"), 'export.worker.ts missing lazy docx import');
+
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('Sẵn sàng ngoại tuyến'), 'App header missing Offline Ready indicator');
+  assert.ok(appSrc.includes('Cài đặt PWA'), 'App header missing PWA Install button');
+  assert.ok(appSrc.includes('StorageManagerModal'), 'App missing Offline Storage Manager modal');
+
+  const pwaHookSrc = fs.readFileSync(path.join(root, 'src/hooks/usePwaStatus.ts'), 'utf8');
+  assert.ok(pwaHookSrc.includes('beforeinstallprompt'), 'usePwaStatus missing beforeinstallprompt handler');
+
+  const storageSrc = fs.readFileSync(path.join(root, 'src/services/offlineStorage.ts'), 'utf8');
+  assert.ok(storageSrc.includes('createOfflineBackupZip') && storageSrc.includes('restoreOfflineBackupZip'), 'offlineStorage missing ZIP backup/restore');
+
+  console.log(
+    `  PASS: Auto-Naming ("${sugOfficial.fileName}"), Auto-Orient 90° (up=${upMetrics.verticalToHorizontalRatio}, side=${sideMetrics.verticalToHorizontalRatio}), Backup/Restore .zip round-trip, Resizable Split-Pane, Find & Replace, and Offline PWA verified.`
+  );
+}
+
+async function verifyVisionEngineV3HighResAntiGlareAndZeroLeaks(cv) {
+  console.log('\n[15/15] Verifying Vision Engine v3 (3000x4000 High-Res Guard, Sub-Pixel Refinement, Safe Dewarp, Anti-Glare <5% Clipping & Zero Mat Leaks)...');
+
+  // 1. Mandatory 3000x4000px input with 4 corners covering ~60% frame area -> dstW, dstH in [1500..2400]
+  const quad60 = [
+    { x: 0.11, y: 0.11 },
+    { x: 0.89, y: 0.12 },
+    { x: 0.88, y: 0.89 },
+    { x: 0.12, y: 0.88 },
+  ];
+  const dims60 = computeTrueWarpDimensions(quad60, 3000, 4000, 2400, { snap: true });
+  assert.ok(
+    dims60.width >= 1500 && dims60.width <= 2400 && dims60.height >= 1500 && dims60.height <= 2400,
+    `3000x4000 (60% quad) output out of [1500..2400]: got ${dims60.width}x${dims60.height}`
+  );
+  assert.equal(dims60.guardTriggered, false);
+
+  // 2. Hard Resolution Guard: tiny spurious quad on 3000x4000 must NEVER drop below 600px
+  const tinyQuad = [
+    { x: 0.45, y: 0.45 },
+    { x: 0.51, y: 0.45 },
+    { x: 0.51, y: 0.52 },
+    { x: 0.45, y: 0.52 },
+  ];
+  const guarded = computeTrueWarpDimensions(tinyQuad, 3000, 4000, 2400, { snap: true });
+  assert.equal(guarded.guardTriggered, true, 'Hard resolution guard failed to trigger on collapsed quad');
+  assert.ok(Math.max(guarded.width, guarded.height) >= 1200, `Guarded output too small: ${guarded.width}x${guarded.height}`);
+
+  // 3. Normalized coordinate contract guard rejects detection pixel coords (e.g. 256x256)
+  let rejectedPixelCoords = false;
+  try {
+    assertNormalizedQuad([
+      { x: 24, y: 18 },
+      { x: 230, y: 20 },
+      { x: 228, y: 240 },
+      { x: 22, y: 238 },
+    ]);
+  } catch {
+    rejectedPixelCoords = true;
+  }
+  assert.equal(rejectedPixelCoords, true, 'assertNormalizedQuad must reject raw pixel coordinates');
+
+  // 4. Near-frontal shot smoothly falls back to geometric-mean opposite-edge ratio
+  const frontalQuad = [
+    { x: 0.15, y: 0.15 },
+    { x: 0.85, y: 0.15 },
+    { x: 0.85, y: 0.85 },
+    { x: 0.15, y: 0.85 },
+  ];
+  const frontalEst = estimateTrueAspectRatio(frontalQuad, 3000, 4000);
+  assert.equal(frontalEst.method, 'geometric-mean');
+  assert.ok(Math.abs(frontalEst.ratio - 0.75) < 0.005);
+
+  const testScope = new MatScope();
+  try {
+    // 5. Sub-pixel Corner Refinement on Full-Res RGBA Mat (corrects ±10px detection quantization)
+    const rW = 1000;
+    const rH = 1300;
+    const truePx = [
+      [150, 140],
+      [855, 165],
+      [875, 1140],
+      [130, 1110],
+    ];
+    const fullMat = testScope.track(makeSkewedDocumentMat(cv, rW, rH, truePx));
+    const noisyNorm = [
+      { x: (truePx[0][0] + 10) / rW, y: (truePx[0][1] - 9) / rH },
+      { x: (truePx[1][0] - 9) / rW, y: (truePx[1][1] + 10) / rH },
+      { x: (truePx[2][0] + 8) / rW, y: (truePx[2][1] + 9) / rH },
+      { x: (truePx[3][0] - 10) / rW, y: (truePx[3][1] - 8) / rH },
+    ];
+    const refRes = refineCornersSubPixel(cv, fullMat, noisyNorm);
+    assert.equal(refRes.applied, true, 'Sub-pixel corner refinement should apply on sharp full-res sheet');
+    const beforeErrPx = Math.max(
+      ...noisyNorm.map((p, i) => Math.hypot(p.x * rW - truePx[i][0], p.y * rH - truePx[i][1]))
+    );
+    const afterErrPx = Math.max(
+      ...refRes.corners.map((p, i) => Math.hypot(p.x * rW - truePx[i][0], p.y * rH - truePx[i][1]))
+    );
+    assert.ok(
+      afterErrPx < beforeErrPx * 0.35 && afterErrPx < 4.5,
+      `Sub-pixel corner refinement did not converge cleanly: before=${beforeErrPx.toFixed(1)}px, after=${afterErrPx.toFixed(1)}px`
+    );
+
+    // 6. Safe Auto-Dewarp v2: ignores sparse 2-line graphic box (must require >= 4 parallel lines)
+    const sparseBox = testScope.track(new cv.Mat(800, 600, cv.CV_8UC4, new cv.Scalar(245, 245, 245, 255)));
+    for (let line = 0; line < 2; line++) {
+      const baseY = 260 + line * 90;
+      for (let x = 80; x < 520; x++) {
+        const u = (x - 80) / 440;
+        const cy = baseY + Math.round(24 * 4 * u * (1 - u));
+        for (let oy = -3; oy <= 3; oy++) {
+          const idx = ((cy + oy) * 600 + x) * 4;
+          sparseBox.data[idx] = 25;
+          sparseBox.data[idx + 1] = 25;
+          sparseBox.data[idx + 2] = 25;
+        }
+      }
+    }
+    const sparseDewarp = autoDewarpSurface(cv, sparseBox, testScope);
+    assert.equal(sparseDewarp.applied, false, 'Safe Dewarp v2 must NOT warp pages with < 4 parallel text lines');
+
+    // 7. Smart Contrast-Verified Border Trim removes a 1.5% dark residual desk edge without clipping text
+    const bordered = testScope.track(new cv.Mat(800, 600, cv.CV_8UC4, new cv.Scalar(242, 242, 242, 255)));
+    for (let y = 0; y < 800; y++) {
+      for (let x = 0; x < 600; x++) {
+        if (x < 9 || y < 10) {
+          const idx = (y * 600 + x) * 4;
+          bordered.data[idx] = 24;
+          bordered.data[idx + 1] = 24;
+          bordered.data[idx + 2] = 24;
+        }
+      }
+    }
+    const trimRes = smartTrimResidualBorders(cv, bordered, testScope, { deskewApplied: false });
+    assert.equal(trimRes.trimmed, true, 'Smart border trim should remove confirmed dark desk slivers');
+    assert.ok(trimRes.mat.cols >= 584 && trimRes.mat.cols < 600);
+    assert.ok(trimRes.mat.rows >= 780 && trimRes.mat.rows < 800);
+
+    // 8. Adaptive Anti-Glare & Auto Pro: Document Text scene with shadow + lamp glare hotspot + faint text
+    const fW = 640;
+    const fH = 840;
+    const docGlare = testScope.track(new cv.Mat(fH, fW, cv.CV_8UC4));
+    for (let y = 0; y < fH; y++) {
+      for (let x = 0; x < fW; x++) {
+        const idx = (y * fW + x) * 4;
+        // Uneven shadow on left (135) -> bright right (230) + overhead lamp glare circle near center
+        const gradBg = 135 + (95 * x) / fW;
+        const glareDist = Math.hypot(x - 380, y - 340);
+        const glareAdd = glareDist < 120 ? Math.round(90 * (1 - glareDist / 120)) : 0;
+        let bg = Math.min(254, Math.round(gradBg + glareAdd));
+
+        // Dark printed text + faint light-gray text lines (must stay readable, NOT clipped to 255!)
+        const isDarkText = y > 90 && y < 400 && y % 26 < 4 && x > 60 && x < 580 && x % 14 < 10;
+        const isFaintText = y > 430 && y < 740 && y % 26 < 4 && x > 60 && x < 580 && x % 14 < 10;
+        const v = isDarkText ? Math.round(bg * 0.22) : isFaintText ? Math.max(0, bg - 52) : bg;
+        docGlare.data[idx] = v;
+        docGlare.data[idx + 1] = v;
+        docGlare.data[idx + 2] = v;
+        docGlare.data[idx + 3] = 255;
+      }
+    }
+
+    const docOut = applyImageFilterV3(
+      cv,
+      docGlare,
+      { filter: 'auto-pro', brightness: 0, contrast: 0, antiGlare: 60 },
+      testScope
+    );
+    assert.equal(docOut.sceneType, 'document_text', 'Light-paper doc misclassified');
+    assert.equal(docOut.antiGlareApplied, true, 'Anti-glare should engage on lamp glare hotspot');
+
+    // Measure CIE Lab L hard clipping at 255: MUST be < 5%!
+    const outRgb = testScope.track(new cv.Mat());
+    cv.cvtColor(docOut.mat, outRgb, cv.COLOR_RGBA2RGB);
+    const outLab = testScope.track(new cv.Mat());
+    cv.cvtColor(outRgb, outLab, cv.COLOR_RGB2Lab);
+    let clippedDoc = 0;
+    const totalPx = fW * fH;
+    for (let i = 0; i < totalPx; i++) {
+      if (outLab.data[i * 3] >= 255) clippedDoc++;
+    }
+    const docClipFrac = clippedDoc / totalPx;
+    assert.ok(
+      docClipFrac < 0.05,
+      `Auto Pro document_text highlight clipping >= 5%: ${(docClipFrac * 100).toFixed(2)}%`
+    );
+
+    // 9. Adaptive Anti-Glare & Auto Pro: Colorful Glossy Product Box / Menu scene with lamp glare
+    const colorBox = testScope.track(new cv.Mat(fH, fW, cv.CV_8UC4));
+    for (let y = 0; y < fH; y++) {
+      for (let x = 0; x < fW; x++) {
+        const idx = (y * fW + x) * 4;
+        // Rich colored quadrants (deep crimson, cobalt blue, golden amber, emerald) + white glare spot
+        let r = y < fH / 2 ? (x < fW / 2 ? 195 : 42) : x < fW / 2 ? 220 : 38;
+        let g = y < fH / 2 ? (x < fW / 2 ? 52 : 95) : x < fW / 2 ? 170 : 148;
+        let b = y < fH / 2 ? (x < fW / 2 ? 48 : 196) : x < fW / 2 ? 40 : 96;
+
+        const glareDist = Math.hypot(x - 320, y - 420);
+        if (glareDist < 110) {
+          const t = 1 - glareDist / 110;
+          r = Math.min(255, Math.round(r + (255 - r) * t * 0.9));
+          g = Math.min(255, Math.round(g + (255 - g) * t * 0.9));
+          b = Math.min(255, Math.round(b + (255 - b) * t * 0.9));
+        }
+        colorBox.data[idx] = r;
+        colorBox.data[idx + 1] = g;
+        colorBox.data[idx + 2] = b;
+        colorBox.data[idx + 3] = 255;
+      }
+    }
+    const colorRgbCheck = testScope.track(new cv.Mat());
+    cv.cvtColor(colorBox, colorRgbCheck, cv.COLOR_RGBA2RGB);
+    const colorScene = classifyPageScene(cv, colorRgbCheck);
+    assert.equal(colorScene.sceneType, 'color_glossy', 'Colorful glossy page misclassified');
+
+    const colorOut = applyImageFilterV3(
+      cv,
+      colorBox,
+      { filter: 'auto-pro', brightness: 0, contrast: 0, antiGlare: 65 },
+      testScope
+    );
+    const cRgb = testScope.track(new cv.Mat());
+    cv.cvtColor(colorOut.mat, cRgb, cv.COLOR_RGBA2RGB);
+    const cLab = testScope.track(new cv.Mat());
+    cv.cvtColor(cRgb, cLab, cv.COLOR_RGB2Lab);
+    let clippedColor = 0;
+    for (let i = 0; i < totalPx; i++) {
+      if (cLab.data[i * 3] >= 255) clippedColor++;
+    }
+    const colorClipFrac = clippedColor / totalPx;
+    assert.ok(
+      colorClipFrac < 0.05,
+      `Auto Pro color_glossy highlight clipping >= 5%: ${(colorClipFrac * 100).toFixed(2)}%`
+    );
+
+    // 10. Sauvola B&W + Magic Color v2 smoke test
+    applyImageFilterV3(cv, docGlare, { filter: 'document-bw', brightness: 0, contrast: 0, antiGlare: 50 }, testScope);
+    applyImageFilterV3(cv, docGlare, { filter: 'magic-color', brightness: 0, contrast: 0, antiGlare: 50 }, testScope);
+
+    // 11. UI Lightbox Fit-to-Viewport + Anti-Glare Slider + Re-process v3 Audit
+    const qlSrc = fs.readFileSync(path.join(root, 'src/components/QuickLookModal.tsx'), 'utf8');
+    assert.ok(qlSrc.includes('vh') && qlSrc.includes('vw') && qlSrc.includes('onReprocess'), 'QuickLookModal missing Fit-to-Viewport or Re-process');
+    const edSrc = fs.readFileSync(path.join(root, 'src/components/CropEnhanceEditor.tsx'), 'utf8');
+    assert.ok(edSrc.includes('auto-pro') && edSrc.includes('Khử chói (Anti-Glare)') && edSrc.includes('handleReprocessFromOriginal'), 'CropEnhanceEditor missing Auto Pro, Anti-Glare slider, or Re-process');
+
+    console.log(
+      `  PASS: 3000x4000(60%)->${dims60.width}x${dims60.height}px, Guard->${guarded.width}x${guarded.height}px, SubPixel ${beforeErrPx.toFixed(1)}px->${afterErrPx.toFixed(1)}px, Auto Pro clipping doc=${(docClipFrac * 100).toFixed(2)}% / color=${(colorClipFrac * 100).toFixed(2)}% (<5%), Safe Dewarp & Smart Trim verified.`
+    );
+  } finally {
+    testScope.dispose();
+  }
+
+  assert.equal(MatScope.liveCount, 0, `OpenCV cv.Mat leak detected in Vision Engine v3! liveCount=${MatScope.liveCount}`);
+}
+
+async function verifyFlatbedVisionEngineV4AndBenchmark(cv) {
+  console.log('\n[16/16] Verifying Flatbed Vision Engine v4 (+11°/-11° Self-Verified Deskew, 3000x2000 Landscape Receipt, Cream-Desk Delta-E + Red Stamp Protection & 2400px Benchmark)...');
+
+  const scope = new MatScope();
+  try {
+    // ===== TEST 1: Anti-Wrong-Sign Self-Verifying Deskew on +11° and -11° tilted documents =====
+    const tW = 720;
+    const tH = 960;
+    const baseDoc = scope.track(new cv.Mat(tH, tW, cv.CV_8UC4, new cv.Scalar(244, 244, 244, 255)));
+    for (let line = 0; line < 15; line++) {
+      const y0 = 120 + line * 48;
+      for (let y = y0; y < y0 + 6; y++) {
+        for (let x = 95; x < tW - 95; x++) {
+          if (x % 26 < 20) {
+            const idx = (y * tW + x) * 4;
+            baseDoc.data[idx] = 22;
+            baseDoc.data[idx + 1] = 22;
+            baseDoc.data[idx + 2] = 22;
+          }
+        }
+      }
+    }
+
+    for (const targetSkew of [11.0, -11.0]) {
+      const tilted = scope.track(new cv.Mat());
+      // Rotate baseDoc by -targetSkew so compensating rotation needed is +targetSkew
+      const M = scope.track(cv.getRotationMatrix2D(new cv.Point(tW / 2, tH / 2), -targetSkew, 1.0));
+      cv.warpAffine(
+        baseDoc,
+        tilted,
+        M,
+        new cv.Size(tW, tH),
+        cv.INTER_CUBIC,
+        cv.BORDER_CONSTANT,
+        new cv.Scalar(244, 244, 244, 255)
+      );
+
+      const fullQuad = [
+        { x: 0.02, y: 0.02 },
+        { x: 0.98, y: 0.02 },
+        { x: 0.98, y: 0.98 },
+        { x: 0.02, y: 0.98 },
+      ];
+      const rectified = executeSinglePassGeometry(
+        cv,
+        tilted,
+        fullQuad,
+        { maxLongEdge: 2800, autoRectify: true, userRotation: 0 },
+        scope
+      );
+
+      // Measure residual skew after Single-Pass Rectification -> MUST be within [-0.5°, +0.5°]!
+      const residualDeg = measureSelfVerifiedDeskewAngle(cv, rectified.mat);
+      assert.ok(
+        Math.abs(rectified.deskewAngleDeg - targetSkew) <= 0.8,
+        `Deskew compensation wrong for ${targetSkew}°: got ${rectified.deskewAngleDeg}°`
+      );
+      assert.ok(
+        Math.abs(residualDeg) <= 0.5,
+        `Residual skew after ${targetSkew}° Auto-Rectify exceeded ±0.5°: residual=${residualDeg}°`
+      );
+    }
+
+    // ===== TEST 2: 3000x2000px Landscape Receipt (70% frame area) -> Landscape, >= 1800px, NEVER 'A4 dọc' =====
+    const lSrcW = 3000;
+    const lSrcH = 2000;
+    // Quad occupies ~70% area: width = 0.84 * 3000 = 2520px, height = 0.833 * 2000 = 1666px (~70% area, ratio ~1.51)
+    const landscapeReceiptQuad = [
+      { x: 0.08, y: 0.085 },
+      { x: 0.92, y: 0.09 },
+      { x: 0.915, y: 0.915 },
+      { x: 0.085, y: 0.92 },
+    ];
+    const lDims = computeTrueWarpDimensions(landscapeReceiptQuad, lSrcW, lSrcH, 2800, { snap: true });
+    assert.ok(
+      lDims.width > lDims.height,
+      `3000x2000 landscape receipt must stay landscape (width > height), got ${lDims.width}x${lDims.height}`
+    );
+    assert.ok(
+      Math.max(lDims.width, lDims.height) >= 1800,
+      `3000x2000 landscape receipt resolution dropped below 1800px: got ${lDims.width}x${lDims.height}`
+    );
+    assert.ok(
+      Math.max(lDims.width, lDims.height) > 2400 && Math.max(lDims.width, lDims.height) <= 2800,
+      `Expected native ~2520px preserved under 2800px ceiling, got ${lDims.width}x${lDims.height}`
+    );
+    assert.notEqual(lDims.snappedTo?.label, 'A4 dọc', 'Landscape receipt MUST NEVER be labeled A4 dọc');
+    assert.equal(lDims.snappedTo, null, 'Free-form 1.51 receipt outside ±5% must keep exact true ratio without snapping');
+
+    // Also verify true A4 landscape (1.414) snaps ONLY to 'A4 ngang', never 'A4 dọc'
+    const a4LandQuad = [
+      { x: 0.1, y: 0.055 },
+      { x: 0.9, y: 0.055 },
+      { x: 0.9, y: 0.904 },
+      { x: 0.1, y: 0.904 },
+    ]; // width = 2400, height = 1698 -> ratio 1.4134
+    const a4LandDims = computeTrueWarpDimensions(a4LandQuad, 3000, 2000, 2800, { snap: true });
+    assert.equal(a4LandDims.snappedTo?.label, 'A4 ngang');
+
+    // ===== TEST 3: Bright Cream/Wood Desk Delta-E Detection + De-Yellowed White Paper & Vivid Red Stamp =====
+    const cW = 540;
+    const cH = 720;
+    const creamDeskMat = scope.track(new cv.Mat(cH, cW, cv.CV_8UC4));
+    const docCornersPx = [
+      [68, 76],
+      [472, 86],
+      [478, 642],
+      [62, 632],
+    ];
+    const docCornersNorm = docCornersPx.map(([x, y]) => ({ x: x / cW, y: y / cH }));
+    const inPoly = (x, y) => {
+      let inside = false;
+      for (let i = 0, j = 3; i < 4; j = i++) {
+        const [xi, yi] = docCornersPx[i];
+        const [xj, yj] = docCornersPx[j];
+        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    for (let y = 0; y < cH; y++) {
+      for (let x = 0; x < cW; x++) {
+        const idx = (y * cW + x) * 4;
+        if (inPoly(x, y)) {
+          // White paper with title text right near the top-left corner (must NOT be clipped!)
+          const isTopHeader = y >= 98 && y <= 122 && x >= 90 && x <= 320 && y % 8 < 4 && x % 10 < 7;
+          const v = isTopHeader ? 26 : 236;
+          creamDeskMat.data[idx] = v;
+          creamDeskMat.data[idx + 1] = v;
+          creamDeskMat.data[idx + 2] = v + 2;
+          creamDeskMat.data[idx + 3] = 255;
+        } else {
+          // Bright cream/beige desk with almost identical luminance (~232) to white paper!
+          creamDeskMat.data[idx] = 242;
+          creamDeskMat.data[idx + 1] = 231;
+          creamDeskMat.data[idx + 2] = 202;
+          creamDeskMat.data[idx + 3] = 255;
+        }
+      }
+    }
+    const detector = new OpenCvDocDetector(cv);
+    const creamDet = detector.detect(creamDeskMat, { workLongEdge: 520 });
+    assert.ok(creamDet !== null, 'Detector failed on white paper over bright cream desk');
+    const creamErr = maxCornerDelta(creamDet.corners, docCornersNorm);
+    assert.ok(creamErr < 0.035, `Cream-desk corner error too high: ${(creamErr * 100).toFixed(2)}%`);
+
+    // Flatbed Tone v4: Yellowish warm-cast paper + black text + red official stamp + blue signature
+    const yellowedDoc = scope.track(new cv.Mat(420, 340, cv.CV_8UC4));
+    for (let y = 0; y < 420; y++) {
+      for (let x = 0; x < 340; x++) {
+        const idx = (y * 340 + x) * 4;
+        const inRedStamp = Math.hypot(x - 240, y - 310) <= 36 && Math.hypot(x - 240, y - 310) >= 24;
+        const inBlueSig = y >= 330 && y <= 336 && x >= 80 && x <= 170;
+        const inBlackText = y >= 70 && y <= 230 && y % 24 < 4 && x >= 45 && x <= 295;
+        if (inRedStamp) {
+          yellowedDoc.data[idx] = 214;
+          yellowedDoc.data[idx + 1] = 36;
+          yellowedDoc.data[idx + 2] = 38;
+        } else if (inBlueSig) {
+          yellowedDoc.data[idx] = 26;
+          yellowedDoc.data[idx + 1] = 68;
+          yellowedDoc.data[idx + 2] = 206;
+        } else if (inBlackText) {
+          yellowedDoc.data[idx] = 44;
+          yellowedDoc.data[idx + 1] = 42;
+          yellowedDoc.data[idx + 2] = 38;
+        } else {
+          // Warm yellow-tinted paper with left shadow
+          const shade = 0.78 + 0.22 * (x / 340);
+          yellowedDoc.data[idx] = Math.round(238 * shade);
+          yellowedDoc.data[idx + 1] = Math.round(227 * shade);
+          yellowedDoc.data[idx + 2] = Math.round(192 * shade);
+        }
+        yellowedDoc.data[idx + 3] = 255;
+      }
+    }
+
+    const flatbedOut = applyImageFilterV3(
+      cv,
+      yellowedDoc,
+      { filter: 'auto-pro', brightness: 0, contrast: 0, antiGlare: 50 },
+      scope
+    );
+    // Sample whitened paper at (x=40, y=40): should be pure bright neutral white (>= 244, |R-B| <= 8)
+    const pPaper = (40 * 340 + 40) * 4;
+    const pr = flatbedOut.mat.data[pPaper];
+    const pg = flatbedOut.mat.data[pPaper + 1];
+    const pb = flatbedOut.mat.data[pPaper + 2];
+    assert.ok(
+      pr >= 242 && pg >= 242 && pb >= 240 && Math.abs(pr - pb) <= 10,
+      `Yellow cast not neutralized to clean flatbed white: RGB=(${pr},${pg},${pb})`
+    );
+
+    // Sample red stamp ring at (x=240, y=280 -> dist=30): must remain vivid red!
+    const pStamp = (280 * 340 + 240) * 4;
+    const sr = flatbedOut.mat.data[pStamp];
+    const sg = flatbedOut.mat.data[pStamp + 1];
+    assert.ok(sr - sg >= 115, `Red official stamp lost vividness: RGB=(${sr},${sg},${flatbedOut.mat.data[pStamp + 2]})`);
+
+    // Sample blue signature at (x=120, y=333): must remain vivid blue!
+    const pSig = (333 * 340 + 120) * 4;
+    const br = flatbedOut.mat.data[pSig];
+    const bb = flatbedOut.mat.data[pSig + 2];
+    assert.ok(bb - br >= 110, `Blue signature lost vividness: RGB=(${br},${flatbedOut.mat.data[pSig + 1]},${bb})`);
+
+    // ===== TEST 4: Full-Res 2400px End-to-End Speed Benchmark =====
+    const bW = 1800;
+    const bH = 2400;
+    const benchQuadPx = [
+      [160, 180],
+      [1630, 225],
+      [1660, 2210],
+      [135, 2170],
+    ];
+    const benchSrc = scope.track(new cv.Mat(bH, bW, cv.CV_8UC4, new cv.Scalar(38, 34, 30, 255)));
+    // Fill tilted paper region rapidly with rows + text bars
+    const bData = benchSrc.data;
+    for (let y = 180; y < 2200; y++) {
+      const t = (y - 180) / 2020;
+      const xL = Math.round(160 * (1 - t) + 135 * t);
+      const xR = Math.round(1630 * (1 - t) + 1660 * t);
+      const rowOff = y * bW;
+      for (let x = xL; x <= xR; x++) {
+        // Add +6.5° tilted text lines inside the paper
+        const yTilted = y - Math.round((x - 900) * Math.tan((6.5 * Math.PI) / 180));
+        const isText = y > 320 && y < 2040 && ((yTilted % 44) + 44) % 44 < 7 && x > xL + 90 && x < xR - 90 && x % 32 < 25;
+        const idx = (rowOff + x) * 4;
+        const v = isText ? 26 : 234;
+        bData[idx] = v;
+        bData[idx + 1] = v - 2;
+        bData[idx + 2] = isText ? 26 : 212;
+      }
+    }
+
+    const t0 = performance.now();
+    // Run detection on 480px proxy (matching vision.worker.ts detectCornersOnBitmap!)
+    const detProxy = scope.track(new cv.Mat());
+    cv.resize(benchSrc, detProxy, new cv.Size(360, 480), 0, 0, cv.INTER_AREA);
+    const benchDet = detector.detect(detProxy, { workLongEdge: 480 });
+    const detectMs = Math.round(performance.now() - t0);
+    assert.ok(benchDet !== null, '2400px benchmark detection failed');
+
+    const benchGeo = executeSinglePassGeometry(
+      cv,
+      benchSrc,
+      benchDet.corners,
+      { maxLongEdge: 2800, autoRectify: true, userRotation: 0 },
+      scope
+    );
+
+    const tFilter0 = performance.now();
+    const benchFiltered = applyImageFilterV3(
+      cv,
+      benchGeo.mat,
+      { filter: 'auto-pro', brightness: 0, contrast: 0, antiGlare: 50 },
+      scope
+    );
+    const filterMs = Math.round(performance.now() - tFilter0);
+    const totalMs = Math.round(performance.now() - t0);
+
+    assert.ok(benchFiltered.mat.rows >= 1800, `2400px benchmark output too small: ${benchFiltered.mat.cols}x${benchFiltered.mat.rows}`);
+    console.log(
+      `  BENCHMARK (Full-Res ${bW}x${bH} -> ${benchFiltered.mat.cols}x${benchFiltered.mat.rows}px): detect=${detectMs}ms | deskew+proxy=${benchGeo.deskewMs}ms (angle=${benchGeo.deskewAngleDeg}°) | single-pass-warp=${benchGeo.warpMs}ms | flatbed-tone=${filterMs}ms | TOTAL=${totalMs}ms`
+    );
+    console.log(
+      `  PASS: ±11° Self-Verified Deskew (<0.5° residual), 3000x2000 Landscape Receipt (${lDims.width}x${lDims.height}px, no A4 dọc), Cream-Desk Delta-E (${(creamErr * 100).toFixed(2)}%), White Paper RGB(${pr},${pg},${pb}) + Red Stamp + Blue Sig & Full-Res Benchmark verified.`
+    );
+  } finally {
+    scope.dispose();
+  }
+
+  assert.equal(MatScope.liveCount, 0, `OpenCV cv.Mat leak in Flatbed Engine v4! liveCount=${MatScope.liveCount}`);
+}
+
 async function main() {
   const cv = await loadRealOpenCv();
   await verifyDistAndPwaAssets();
@@ -738,7 +1666,12 @@ async function main() {
   await verifyStage2EmaAndAutoCapture();
   await verifyModernStudioUxAndPerfGuardrails();
   await verifyMultiStrategyAccuracyRecoveryAndZeroLeaks(cv);
-  console.log('\nALL 11 VERIFICATION SUITES PASSED SUCCESSFULLY.');
+  await verifyStage26True3DAutoFlatteningAndZeroLeaks(cv);
+  await verifyStage3ProPdfStudioAndEncryption();
+  await verifyStage4OfflineOcrSplitPaneAndPwa();
+  await verifyVisionEngineV3HighResAntiGlareAndZeroLeaks(cv);
+  await verifyFlatbedVisionEngineV4AndBenchmark(cv);
+  console.log('\nALL 16 VERIFICATION SUITES PASSED SUCCESSFULLY.');
 }
 
 main().catch((err) => {

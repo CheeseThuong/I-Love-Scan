@@ -1,5 +1,10 @@
-import type { OcrLanguage, OcrResult } from '../../types/scanner';
-import type { IOcrEngine, OcrProgressEvent, OcrRecognizeOptions } from './IOcrEngine';
+import type { OcrLanguage } from '../../types/scanner';
+import type {
+  IOcrEngine,
+  OcrProgressEvent,
+  OcrRecognizeOptions,
+  OcrRecognizeOutput,
+} from './IOcrEngine';
 
 export interface PaddleOnnxOcrConfig {
   detModelUrl: string;
@@ -51,7 +56,7 @@ export class PaddleOnnxOcrEngine implements IOcrEngine {
   async recognize(
     _imageBlob: Blob,
     _options: OcrRecognizeOptions
-  ): Promise<OcrResult> {
+  ): Promise<OcrRecognizeOutput> {
     throw new Error(
       'PaddleOnnxOcrEngine chưa có bộ trọng số PP-OCRv4 ONNX được cài đặt trong /public/models/paddleocr/. Vui lòng sử dụng Tesseract.js (vie + eng).'
     );

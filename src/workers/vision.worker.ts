@@ -5,7 +5,9 @@ import type {
   DetectionMethod,
   FilterMode,
   LiveFrameAnalysis,
+  ProcessedOutputFormat,
   QuadPoints,
+  RectificationReport,
   RotationAngle,
   VisionEngineStatus,
 } from '../types/scanner';
@@ -19,17 +21,20 @@ import type {
 } from '../types/workers';
 import {
   DEFAULT_FULL_FRAME_QUAD,
-  MAX_STORAGE_LONG_EDGE,
+  MAX_OUTPUT_SIDE,
   THUMBNAIL_LONG_EDGE,
   clampQuad,
   cloneQuad,
-  computeWarpedDimensions,
   distance2D,
   orderQuadPoints,
+  quadArea,
 } from '../utils/geometry';
+import { assertNormalizedQuad } from '../core/geometry';
+import { applyImageFilterV3 } from '../core/imageFilters';
 import { MatScope, type CvMat, type CvModule } from './vision/cvTypes';
 import { OpenCvDocDetector } from './vision/OpenCvDocDetector';
 import { OnnxDocDetector, type OnnxModelSource } from './vision/OnnxDocDetector';
+import { executeSinglePassGeometry } from './vision/singlePassWarp';
 import {
   DEFAULT_SHARPNESS_THRESHOLD,
   computeLaplacianSharpness,
@@ -37,6 +42,8 @@ import {
 
 declare const self: DedicatedWorkerGlobalScope;
 
+const DEFAULT_PROCESSED_JPEG_QUALITY = 0.94;
+const DEFAULT_PROCESSED_WEBP_QUALITY = 0.95;
 const THUMBNAIL_JPEG_QUALITY = 0.75;
 
 let cvInstance: CvModule | null = null;
@@ -212,45 +219,15 @@ async function bitmapToRgbaMat(
   }
 }
 
-async function bitmapToNormalizedTransferable(
-  bitmap: ImageBitmap,
-  maxLongEdge: number,
-  quality = 0.92
-): Promise<{ image: TransferableImage; width: number; height: number }> {
-  const srcW = bitmap.width;
-  const srcH = bitmap.height;
-  const longEdge = Math.max(srcW, srcH);
-  const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
-  const outW = Math.max(1, Math.round(srcW * scale));
-  const outH = Math.max(1, Math.round(srcH * scale));
-
-  const canvas = new OffscreenCanvas(outW, outH);
-  try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, outW, outH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bitmap, 0, 0, outW, outH);
-
-    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
-    const image = await blobToTransferable(blob);
-    return { image, width: outW, height: outH };
-  } finally {
-    canvas.width = 0;
-    canvas.height = 0;
-  }
-}
-
 /**
  * Encodes a processed RGBA cv.Mat into:
- *  - High-res processed JPEG (quality 0.92) as a Transferable ArrayBuffer
- *  - Lightweight thumbnail JPEG (width/long edge <= 360px, quality 0.75) as a Transferable ArrayBuffer
+ *  - High-res processed JPEG (quality 0.94) or WebP (quality 0.95) as a Transferable ArrayBuffer
+ *  - Lightweight thumbnail JPEG (long edge <= 360px, quality 0.75) as a Transferable ArrayBuffer
  */
 async function rgbaMatToTransferables(
   rgbaMat: CvMat,
-  quality = 0.92
+  format: ProcessedOutputFormat = 'jpeg',
+  quality?: number
 ): Promise<{
   processedImage: TransferableImage;
   thumbnailImage: TransferableImage;
@@ -270,7 +247,23 @@ async function rgbaMatToTransferables(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
     ctx.putImageData(imageData, 0, 0);
-    const processedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+
+    let processedBlob: Blob;
+    if (format === 'webp') {
+      const q = quality ?? DEFAULT_PROCESSED_WEBP_QUALITY;
+      const candidate = await canvas.convertToBlob({ type: 'image/webp', quality: q });
+      // Fallback to JPEG 0.94 if browser lacks OffscreenCanvas WebP encoder
+      processedBlob =
+        candidate.type === 'image/webp'
+          ? candidate
+          : await canvas.convertToBlob({
+              type: 'image/jpeg',
+              quality: DEFAULT_PROCESSED_JPEG_QUALITY,
+            });
+    } else {
+      const q = quality ?? DEFAULT_PROCESSED_JPEG_QUALITY;
+      processedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: q });
+    }
 
     // Pre-generate 360px JPEG 0.75 thumbnail for instant 60fps grid scrolling
     const longEdge = Math.max(width, height);
@@ -341,13 +334,28 @@ async function detectCornersOnMat(
     };
   }
 
-  // Multi-strategy OpenCV detector (Lab-CLAHE + HSV-S, 5x5x3 MORPH_CLOSE, 4-line recovery, Sobel gradient scoring)
-  const cvResult = cvDetector
+  // Multi-strategy OpenCV detector running strictly on downscaled Detection Canvas
+  // (320px for live / 480px for still) returning normalized [0..1] coordinates.
+  const stillMinArea = minAreaFraction ?? (liveMode ? 0.04 : 0.12);
+  let cvResult = cvDetector
     ? cvDetector.detect(rgba, {
-        workLongEdge: liveMode ? 360 : 720,
-        minAreaFraction: minAreaFraction ?? (liveMode ? 0.04 : 0.05),
+        workLongEdge: liveMode ? 320 : 480,
+        minAreaFraction: stillMinArea,
       })
     : null;
+
+  // Secondary gentler area fallback for smaller cards/receipts if no >= 12% sheet found
+  if (!cvResult && !liveMode && stillMinArea > 0.06 && cvDetector) {
+    cvResult = cvDetector.detect(rgba, {
+      workLongEdge: 480,
+      minAreaFraction: 0.06,
+    });
+  }
+
+  // Reject tiny spurious ONNX clusters (< 8% area on normal document stills)
+  if (!liveMode && onnxResult && quadArea(onnxResult.corners) < Math.min(0.08, stillMinArea)) {
+    onnxResult = null;
+  }
 
   let chosenCorners: QuadPoints = cloneQuad(DEFAULT_FULL_FRAME_QUAD);
   let confidence = 0;
@@ -368,30 +376,42 @@ async function detectCornersOnMat(
         x: onnxResult!.corners[i].x * wOnnx + cvResult.corners[i].x * wCv,
         y: onnxResult!.corners[i].y * wOnnx + cvResult.corners[i].y * wCv,
       })) as QuadPoints;
-      chosenCorners = clampQuad(orderQuadPoints(fused));
+      chosenCorners = assertNormalizedQuad(clampQuad(orderQuadPoints(fused)), 'detectCornersOnMat:fused');
       confidence = Math.min(0.99, Math.max(onnxResult.confidence, cvResult.confidence) + 0.05);
       method = 'onnx+opencv';
-    } else if (onnxResult.confidence >= 0.56) {
-      chosenCorners = onnxResult.corners;
+    } else if (
+      cvResult.confidence >= 0.72 &&
+      quadArea(cvResult.corners) > quadArea(onnxResult.corners) * 1.45
+    ) {
+      // OpenCV detected a significantly larger, sharply-bounded full document (e.g. colored
+      // box/menu where ONNX locked onto a smaller white inner label)
+      chosenCorners = assertNormalizedQuad(cvResult.corners, 'detectCornersOnMat:opencv-full');
+      confidence = cvResult.confidence;
+      method = 'opencv';
+    } else if (
+      onnxResult.confidence + (quadArea(onnxResult.corners) >= 0.2 ? 0.04 : 0) >=
+      cvResult.confidence
+    ) {
+      chosenCorners = assertNormalizedQuad(onnxResult.corners, 'detectCornersOnMat:onnx');
       confidence = onnxResult.confidence;
       method = onnxMethod;
     } else {
-      chosenCorners = cvResult.corners;
+      chosenCorners = assertNormalizedQuad(cvResult.corners, 'detectCornersOnMat:opencv');
       confidence = cvResult.confidence;
       method = 'opencv';
     }
   } else if (onnxResult) {
-    chosenCorners = onnxResult.corners;
+    chosenCorners = assertNormalizedQuad(onnxResult.corners, 'detectCornersOnMat:onnx');
     confidence = onnxResult.confidence;
     method = onnxMethod;
   } else if (cvResult) {
-    chosenCorners = cvResult.corners;
+    chosenCorners = assertNormalizedQuad(cvResult.corners, 'detectCornersOnMat:opencv');
     confidence = cvResult.confidence;
     method = 'opencv';
   }
 
   return {
-    corners: chosenCorners,
+    corners: assertNormalizedQuad(chosenCorners, 'detectCornersOnMat:out'),
     confidence: Number(confidence.toFixed(3)),
     method,
     durationMs: Math.round(performance.now() - start),
@@ -411,7 +431,8 @@ async function analyzeLiveFrame(
 
   const scope = new MatScope();
   try {
-    const workRgba = await bitmapToRgbaMat(cv, bitmap, 480, scope);
+    // Strictly isolated Detection Canvas (max side 320px for live speed)
+    const workRgba = await bitmapToRgbaMat(cv, bitmap, 320, scope);
 
     const detection = await detectCornersOnMat(workRgba, {
       useOnnx,
@@ -448,7 +469,9 @@ async function detectCornersOnBitmap(
   const cv = await loadOpenCV();
   const scope = new MatScope();
   try {
-    const workRgba = await bitmapToRgbaMat(cv, bitmap, 768, scope);
+    // Strictly isolated Detection Canvas (max side 480px; ONNX internally resizes to 256x256).
+    // Output is ALWAYS normalized [0.0..1.0], never detection pixel coords.
+    const workRgba = await bitmapToRgbaMat(cv, bitmap, 480, scope);
     return await detectCornersOnMat(workRgba, {
       useOnnx,
       liveMode: false,
@@ -459,205 +482,7 @@ async function detectCornersOnBitmap(
   }
 }
 
-// ==================== PERSPECTIVE WARP & DOCUMENT FILTERS ====================
-
-function normalizeIlluminationChannel(
-  cv: CvModule,
-  singleChannel: CvMat,
-  scope: MatScope,
-  targetWhite = 246
-): CvMat {
-  const h = singleChannel.rows;
-  const w = singleChannel.cols;
-
-  const smallW = Math.max(16, Math.round(w / 4));
-  const smallH = Math.max(16, Math.round(h / 4));
-  const small = scope.track(new cv.Mat());
-  cv.resize(singleChannel, small, new cv.Size(smallW, smallH), 0, 0, cv.INTER_AREA);
-
-  const k = Math.max(15, Math.min(51, Math.round(Math.min(smallW, smallH) * 0.14) | 1));
-  const smallBlur = scope.track(new cv.Mat());
-  cv.GaussianBlur(small, smallBlur, new cv.Size(k, k), 0);
-
-  const bg = scope.track(new cv.Mat());
-  cv.resize(smallBlur, bg, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
-
-  const floorMat = scope.track(new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(22)));
-  const safeBg = scope.track(new cv.Mat());
-  cv.max(bg, floorMat, safeBg);
-
-  const normalized = scope.track(new cv.Mat());
-  cv.divide(singleChannel, safeBg, normalized, targetWhite, cv.CV_8UC1);
-  return normalized;
-}
-
-function applyDocumentFilter(
-  cv: CvModule,
-  srcRgba: CvMat,
-  filter: FilterMode,
-  brightness: number,
-  contrast: number,
-  scope: MatScope
-): CvMat {
-  const rgb = scope.track(new cv.Mat());
-  cv.cvtColor(srcRgba, rgb, cv.COLOR_RGBA2RGB);
-
-  let processedRgb: CvMat;
-
-  if (filter === 'magic-color') {
-    const lab = scope.track(new cv.Mat());
-    cv.cvtColor(rgb, lab, cv.COLOR_RGB2Lab);
-
-    const channels = scope.track(new cv.MatVector());
-    cv.split(lab, channels);
-    const lChan = scope.track(channels.get(0));
-    const aChan = scope.track(channels.get(1));
-    const bChan = scope.track(channels.get(2));
-
-    const lNorm = normalizeIlluminationChannel(cv, lChan, scope, 248);
-
-    const clahe = scope.track(
-      cv.createCLAHE
-        ? cv.createCLAHE(2.0, new cv.Size(8, 8))
-        : new cv.CLAHE(2.0, new cv.Size(8, 8))
-    );
-    const lClahe = scope.track(new cv.Mat());
-    clahe.apply(lNorm, lClahe);
-
-    const lBlend = scope.track(new cv.Mat());
-    cv.addWeighted(lNorm, 0.55, lClahe, 0.45, 0, lBlend);
-
-    const aBoost = scope.track(new cv.Mat());
-    const bBoost = scope.track(new cv.Mat());
-    aChan.convertTo(aBoost, -1, 1.12, -128 * 0.12);
-    bChan.convertTo(bBoost, -1, 1.12, -128 * 0.12);
-
-    const mergedVec = scope.track(new cv.MatVector());
-    mergedVec.push_back(lBlend);
-    mergedVec.push_back(aBoost);
-    mergedVec.push_back(bBoost);
-
-    const labEnhanced = scope.track(new cv.Mat());
-    cv.merge(mergedVec, labEnhanced);
-
-    const rgbTemp = scope.track(new cv.Mat());
-    cv.cvtColor(labEnhanced, rgbTemp, cv.COLOR_Lab2RGB);
-
-    const blur = scope.track(new cv.Mat());
-    cv.GaussianBlur(rgbTemp, blur, new cv.Size(0, 0), 1.4);
-    processedRgb = scope.track(new cv.Mat());
-    cv.addWeighted(rgbTemp, 1.38, blur, -0.38, 0, processedRgb);
-  } else if (filter === 'document-bw') {
-    const gray = scope.track(new cv.Mat());
-    cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
-
-    const lNorm = normalizeIlluminationChannel(cv, gray, scope, 250);
-    const denoised = scope.track(new cv.Mat());
-    cv.GaussianBlur(lNorm, denoised, new cv.Size(3, 3), 0);
-
-    const blockSize = Math.max(
-      15,
-      Math.min(51, Math.round(Math.min(gray.cols, gray.rows) * 0.025) | 1)
-    );
-    const bw = scope.track(new cv.Mat());
-    cv.adaptiveThreshold(
-      denoised,
-      bw,
-      255,
-      cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-      cv.THRESH_BINARY,
-      blockSize,
-      11
-    );
-
-    const bwRgba = scope.track(new cv.Mat());
-    cv.cvtColor(bw, bwRgba, cv.COLOR_GRAY2RGBA);
-    processedRgb = scope.track(new cv.Mat());
-    cv.cvtColor(bwRgba, processedRgb, cv.COLOR_RGBA2RGB);
-  } else if (filter === 'grayscale') {
-    const gray = scope.track(new cv.Mat());
-    cv.cvtColor(rgb, gray, cv.COLOR_RGB2GRAY);
-    const lNorm = normalizeIlluminationChannel(cv, gray, scope, 246);
-
-    const clahe = scope.track(
-      cv.createCLAHE
-        ? cv.createCLAHE(2.2, new cv.Size(8, 8))
-        : new cv.CLAHE(2.2, new cv.Size(8, 8))
-    );
-    const enhanced = scope.track(new cv.Mat());
-    clahe.apply(lNorm, enhanced);
-
-    const grayRgba = scope.track(new cv.Mat());
-    cv.cvtColor(enhanced, grayRgba, cv.COLOR_GRAY2RGBA);
-    processedRgb = scope.track(new cv.Mat());
-    cv.cvtColor(grayRgba, processedRgb, cv.COLOR_RGBA2RGB);
-  } else if (filter === 'sharpen') {
-    const blur = scope.track(new cv.Mat());
-    cv.GaussianBlur(rgb, blur, new cv.Size(0, 0), 1.6);
-    processedRgb = scope.track(new cv.Mat());
-    cv.addWeighted(rgb, 1.65, blur, -0.65, 0, processedRgb);
-  } else {
-    processedRgb = rgb;
-  }
-
-  let finalRgb = processedRgb;
-  if (brightness !== 0 || contrast !== 0) {
-    const alpha = Math.max(0.3, 1 + contrast / 100);
-    const beta = brightness * 1.6 + 128 * (1 - alpha);
-    finalRgb = scope.track(new cv.Mat());
-    processedRgb.convertTo(finalRgb, -1, alpha, beta);
-  }
-
-  const outRgba = scope.track(new cv.Mat());
-  cv.cvtColor(finalRgb, outRgba, cv.COLOR_RGB2RGBA);
-  return outRgba;
-}
-
-function warpMatByQuad(
-  cv: CvModule,
-  srcMat: CvMat,
-  corners: QuadPoints,
-  maxLongEdge: number,
-  scope: MatScope
-): CvMat {
-  const srcW = srcMat.cols;
-  const srcH = srcMat.rows;
-  const ordered = clampQuad(orderQuadPoints(corners));
-  const { width: outW, height: outH } = computeWarpedDimensions(
-    ordered,
-    srcW,
-    srcH,
-    Math.min(maxLongEdge, MAX_STORAGE_LONG_EDGE)
-  );
-
-  const srcTri = scope.track(
-    cv.matFromArray(4, 1, cv.CV_32FC2, [
-      ordered[0].x * srcW,
-      ordered[0].y * srcH,
-      ordered[1].x * srcW,
-      ordered[1].y * srcH,
-      ordered[2].x * srcW,
-      ordered[2].y * srcH,
-      ordered[3].x * srcW,
-      ordered[3].y * srcH,
-    ])
-  );
-  const dstTri = scope.track(
-    cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, outW, 0, outW, outH, 0, outH])
-  );
-
-  const transformMatrix = scope.track(cv.getPerspectiveTransform(srcTri, dstTri));
-  const warpedMat = scope.track(new cv.Mat());
-  cv.warpPerspective(
-    srcMat,
-    warpedMat,
-    transformMatrix,
-    new cv.Size(outW, outH),
-    cv.INTER_CUBIC,
-    cv.BORDER_REPLICATE
-  );
-  return warpedMat;
-}
+// ==================== SINGLE-PASS FLATBED VISION ENGINE v4 ====================
 
 async function warpAndEnhanceBitmap(
   bitmap: ImageBitmap,
@@ -665,47 +490,86 @@ async function warpAndEnhanceBitmap(
   filter: FilterMode,
   brightness: number,
   contrast: number,
+  antiGlare: number,
   rotation: RotationAngle,
-  maxLongEdge: number
+  maxLongEdge: number,
+  autoRectify = true,
+  outputFormat: ProcessedOutputFormat = 'jpeg',
+  outputQuality?: number,
+  detectMs = 0
 ): Promise<WarpAndEnhanceWire> {
   const start = performance.now();
   const cv = await loadOpenCV();
 
   const scope = new MatScope();
   try {
-    const srcMat = await bitmapToRgbaMat(cv, bitmap, null, scope);
-    const warpedMat = warpMatByQuad(cv, srcMat, corners, maxLongEdge, scope);
+    // Decode Full-Res Processing Mat (cap input at 3600px solely to bound WASM heap on 48MP RAWs,
+    // while output cap is strictly MAX_OUTPUT_SIDE = 2800px; <= 3600px images stay 100% native!)
+    const srcLong = Math.max(bitmap.width, bitmap.height);
+    const decodeCap = srcLong > 3600 ? 3600 : null;
+    const srcMat = await bitmapToRgbaMat(cv, bitmap, decodeCap, scope);
 
-    let orientedMat = warpedMat;
-    if (rotation !== 0) {
-      orientedMat = scope.track(new cv.Mat());
-      const rotCode =
-        rotation === 90
-          ? cv.ROTATE_90_CLOCKWISE
-          : rotation === 180
-            ? cv.ROTATE_180
-            : cv.ROTATE_90_COUNTERCLOCKWISE;
-      cv.rotate(warpedMat, orientedMat, rotCode);
-    }
-
-    const filteredMat = applyDocumentFilter(
+    // 1. Single-Pass Combined Geometry (Sub-pixel refine + 800px proxy Auto-90°/Self-Verified
+    //    [-15,+15] Deskew/Trim/Dewarp + ONE Lanczos4/Cubic resample directly from full-res srcMat!)
+    const geoRes = executeSinglePassGeometry(
       cv,
-      orientedMat,
-      filter,
-      brightness,
-      contrast,
+      srcMat,
+      corners,
+      {
+        maxLongEdge: Math.min(maxLongEdge, MAX_OUTPUT_SIDE),
+        autoRectify,
+        userRotation: rotation,
+      },
       scope
     );
 
+    // 2. Vectorized Flatbed White Paper + Vivid Ink/Stamp Protection Engine v4
+    const tFilterStart = performance.now();
+    const filterRes = applyImageFilterV3(
+      cv,
+      geoRes.mat,
+      { filter, brightness, contrast, antiGlare },
+      scope
+    );
+    const filterMs = Math.round(performance.now() - tFilterStart);
+
     const { processedImage, thumbnailImage, width, height } =
-      await rgbaMatToTransferables(filteredMat, 0.92);
+      await rgbaMatToTransferables(filterRes.mat, outputFormat, outputQuality);
+
+    const totalMs = Math.round(performance.now() - start);
+    const rectification: RectificationReport = {
+      autoRectified: autoRectify,
+      trueAspectMethod: geoRes.trueAspectMethod,
+      realAspectRatio: geoRes.realAspectRatio,
+      snappedPaperLabel: geoRes.snappedPaperLabel,
+      dewarped: geoRes.dewarped,
+      dewarpMaxBowPx: geoRes.dewarpMaxBowPx,
+      orientationRotated90: geoRes.orientationRotated90,
+      deskewAngleDeg: geoRes.deskewAngleDeg,
+      illuminationFlattened: filterRes.illuminationFlattened,
+      sceneType: filterRes.sceneType,
+      antiGlareApplied: filterRes.antiGlareApplied,
+      glarePixelFraction: filterRes.glarePixelFraction,
+      cornersSubpixelRefined: geoRes.cornersSubpixelRefined,
+      borderTrimmed: geoRes.borderTrimmed,
+      resolutionGuardTriggered: geoRes.resolutionGuardTriggered,
+      singlePassRemap: true,
+      timings: {
+        detectMs,
+        deskewMs: geoRes.deskewMs,
+        warpMs: geoRes.warpMs,
+        filterMs,
+        totalMs,
+      },
+    };
 
     return {
       processedImage,
       thumbnailImage,
       width,
       height,
-      durationMs: Math.round(performance.now() - start),
+      durationMs: totalMs,
+      rectification,
     };
   } finally {
     scope.dispose();
@@ -740,7 +604,7 @@ async function composeCccdA4(params: {
       bitmap: ImageBitmap,
       providedCorners?: QuadPoints
     ): Promise<CvMat> => {
-      const srcMat = await bitmapToRgbaMat(cv, bitmap, MAX_STORAGE_LONG_EDGE, scope);
+      const srcMat = await bitmapToRgbaMat(cv, bitmap, MAX_OUTPUT_SIDE, scope);
       let quad = providedCorners;
       if (!quad) {
         const det = await detectCornersOnMat(srcMat, {
@@ -751,7 +615,13 @@ async function composeCccdA4(params: {
         quad = det.corners;
       }
 
-      const warped = warpMatByQuad(cv, srcMat, quad, 1600, scope);
+      const warped = executeSinglePassGeometry(
+        cv,
+        srcMat,
+        quad,
+        { maxLongEdge: 1600, autoRectify: true, userRotation: 0 },
+        scope
+      ).mat;
 
       let landscape = warped;
       if (warped.rows > warped.cols) {
@@ -759,7 +629,12 @@ async function composeCccdA4(params: {
         cv.rotate(warped, landscape, cv.ROTATE_90_CLOCKWISE);
       }
 
-      const enhanced = applyDocumentFilter(cv, landscape, params.filter, 0, 0, scope);
+      const { mat: enhanced } = applyImageFilterV3(
+        cv,
+        landscape,
+        { filter: params.filter, brightness: 0, contrast: 0, antiGlare: 50 },
+        scope
+      );
       const fitted = scope.track(new cv.Mat());
       cv.resize(enhanced, fitted, new cv.Size(CARD_W, CARD_H), 0, 0, cv.INTER_CUBIC);
       return fitted;
@@ -799,7 +674,7 @@ async function composeCccdA4(params: {
     );
 
     const { processedImage, thumbnailImage, width, height } =
-      await rgbaMatToTransferables(a4Canvas, 0.93);
+      await rgbaMatToTransferables(a4Canvas, 'jpeg', 0.94);
 
     return {
       processedImage,
@@ -880,38 +755,42 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
       }
 
       case 'ingest-and-detect': {
-        const { image, useOnnx, autoWarp, filter, maxLongEdge } = req.payload;
-        const capEdge = Math.min(maxLongEdge, MAX_STORAGE_LONG_EDGE);
+        const {
+          image,
+          useOnnx,
+          autoWarp,
+          autoRectify,
+          filter,
+          maxLongEdge,
+          outputFormat,
+          outputQuality,
+        } = req.payload;
+        const capEdge = Math.min(maxLongEdge, MAX_OUTPUT_SIDE);
+
+        // Engineering Rule v4: Keep originalImage 100% untouched at true native resolution!
         const rawBitmap = await decodeTransferableImage(image);
-        let originalImage: TransferableImage;
-        let originalWidth: number;
-        let originalHeight: number;
-
         try {
-          const norm = await bitmapToNormalizedTransferable(rawBitmap, capEdge, 0.93);
-          originalImage = norm.image;
-          originalWidth = norm.width;
-          originalHeight = norm.height;
-        } finally {
-          rawBitmap.close();
-        }
-
-        const normBitmap = await decodeTransferableImage(originalImage);
-        try {
-          const detection = await detectCornersOnBitmap(normBitmap, useOnnx);
+          const originalWidth = rawBitmap.width;
+          const originalHeight = rawBitmap.height;
+          const detection = await detectCornersOnBitmap(rawBitmap, useOnnx);
           const cornersToUse = autoWarp ? detection.corners : DEFAULT_FULL_FRAME_QUAD;
           const warped = await warpAndEnhanceBitmap(
-            normBitmap,
+            rawBitmap,
             cornersToUse,
             filter,
             0,
             0,
+            50,
             0,
-            capEdge
+            capEdge,
+            autoRectify,
+            outputFormat ?? 'jpeg',
+            outputQuality,
+            detection.durationMs
           );
 
           const data: IngestAndDetectWire = {
-            originalImage,
+            originalImage: image,
             processedImage: warped.processedImage,
             thumbnailImage: warped.thumbnailImage,
             originalWidth,
@@ -919,6 +798,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             width: warped.width,
             height: warped.height,
             detection,
+            rectification: warped.rectification,
           };
 
           const res: VisionResponse = {
@@ -933,7 +813,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             data.thumbnailImage.buffer,
           ]);
         } finally {
-          normBitmap.close();
+          rawBitmap.close();
         }
         break;
       }
@@ -942,11 +822,15 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
         const {
           originalImage,
           corners,
+          autoRectify,
           filter,
           brightness,
           contrast,
+          antiGlare,
           rotation,
           maxLongEdge,
+          outputFormat,
+          outputQuality,
         } = req.payload;
         const bitmap = await decodeTransferableImage(originalImage);
         try {
@@ -956,8 +840,12 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             filter,
             brightness,
             contrast,
+            antiGlare ?? 50,
             rotation,
-            maxLongEdge
+            maxLongEdge,
+            autoRectify,
+            outputFormat ?? 'jpeg',
+            outputQuality
           );
           const res: VisionResponse = {
             id: req.id,

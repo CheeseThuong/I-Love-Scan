@@ -67,6 +67,7 @@ export interface CvModule {
   CV_8UC3: number;
   CV_8UC4: number;
   CV_32F: number;
+  CV_32FC1: number;
   CV_64F: number;
   CV_32SC2: number;
   CV_32FC2: number;
@@ -81,6 +82,7 @@ export interface CvModule {
   INTER_AREA: number;
   INTER_LINEAR: number;
   INTER_CUBIC: number;
+  INTER_LANCZOS4?: number;
   BORDER_DEFAULT: number;
   BORDER_REPLICATE: number;
   BORDER_CONSTANT: number;
@@ -205,6 +207,7 @@ export interface CvModule {
     closed: boolean
   ): void;
   minAreaRect(points: CvMat): CvRotatedRect;
+  boundingRect(points: CvMat): CvRect;
   getPerspectiveTransform(src: CvMat, dst: CvMat): CvMat;
   warpPerspective(
     src: CvMat,
@@ -214,6 +217,34 @@ export interface CvModule {
     flags?: number,
     borderMode?: number,
     borderValue?: CvScalar
+  ): void;
+  getRotationMatrix2D(center: CvPoint, angle: number, scale: number): CvMat;
+  warpAffine(
+    src: CvMat,
+    dst: CvMat,
+    M: CvMat,
+    dsize: CvSize,
+    flags?: number,
+    borderMode?: number,
+    borderValue?: CvScalar
+  ): void;
+  remap(
+    src: CvMat,
+    dst: CvMat,
+    map1: CvMat,
+    map2: CvMat,
+    interpolation: number,
+    borderMode?: number,
+    borderValue?: CvScalar
+  ): void;
+  HoughLinesP(
+    image: CvMat,
+    lines: CvMat,
+    rho: number,
+    theta: number,
+    threshold: number,
+    minLineLength?: number,
+    maxLineGap?: number
   ): void;
   rotate(src: CvMat, dst: CvMat, rotateCode: number): void;
   rectangle(
@@ -231,6 +262,22 @@ export interface CvModule {
     dst: CvMat,
     scale?: number,
     dtype?: number
+  ): void;
+  multiply(
+    src1: CvMat,
+    src2: CvMat,
+    dst: CvMat,
+    scale?: number,
+    dtype?: number
+  ): void;
+  boxFilter(
+    src: CvMat,
+    dst: CvMat,
+    ddepth: number,
+    ksize: CvSize,
+    anchor?: CvPoint,
+    normalize?: boolean,
+    borderType?: number
   ): void;
   max(src1: CvMat, src2: CvMat, dst: CvMat): void;
   addWeighted(

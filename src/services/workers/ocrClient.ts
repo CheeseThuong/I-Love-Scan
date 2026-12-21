@@ -1,12 +1,28 @@
-import type { OcrLanguage, OcrResult } from '../../types/scanner';
-import type { OcrMessage, OcrRequest } from '../../types/workers';
+import type { OcrLanguage } from '../../types/scanner';
+import type { OcrMessage, OcrRequest, OcrStage } from '../../types/workers';
+import type { OcrRecognizeOutput } from '../ocr/IOcrEngine';
+
+export interface OcrProgressUpdate {
+  stage: OcrStage;
+  status: string;
+  progress: number;
+  fromCache?: boolean;
+  loadedBytes?: number;
+  totalBytes?: number;
+}
 
 export interface OcrProgressCallback {
-  (progress: { status: string; progress: number }): void;
+  (progress: OcrProgressUpdate): void;
+}
+
+export interface OcrClientRecognizeOptions {
+  autoOrient?: boolean;
+  engine?: 'tesseract' | 'paddle-onnx';
+  onProgress?: OcrProgressCallback;
 }
 
 interface PendingOcr {
-  resolve: (result: OcrResult) => void;
+  resolve: (output: OcrRecognizeOutput) => void;
   reject: (err: Error) => void;
   onProgress?: OcrProgressCallback;
 }
@@ -28,13 +44,24 @@ class OcrWorkerClient {
         if (!entry) return;
 
         if (msg.kind === 'progress') {
-          entry.onProgress?.({ status: msg.status, progress: msg.progress });
+          entry.onProgress?.({
+            stage: msg.stage,
+            status: msg.status,
+            progress: msg.progress,
+            fromCache: msg.fromCache,
+            loadedBytes: msg.loadedBytes,
+            totalBytes: msg.totalBytes,
+          });
           return;
         }
 
         this.pending.delete(msg.id);
         if (msg.ok) {
-          entry.resolve(msg.data);
+          entry.resolve({
+            result: msg.data,
+            rotatedBlob: msg.rotatedBlob,
+            rotatedThumbnailBlob: msg.rotatedThumbnailBlob,
+          });
         } else {
           entry.reject(new Error(msg.error));
         }
@@ -53,18 +80,26 @@ class OcrWorkerClient {
   recognize(
     blob: Blob,
     language: OcrLanguage,
-    onProgress?: OcrProgressCallback,
-    engine: 'tesseract' | 'paddle-onnx' = 'tesseract'
-  ): Promise<OcrResult> {
+    options?: OcrClientRecognizeOptions
+  ): Promise<OcrRecognizeOutput> {
     const id = `ocr_${++this.seq}`;
     const worker = this.getWorker();
 
-    return new Promise<OcrResult>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onProgress });
+    return new Promise<OcrRecognizeOutput>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve,
+        reject,
+        onProgress: options?.onProgress,
+      });
       const req: OcrRequest = {
         id,
         type: 'recognize',
-        payload: { blob, language, engine },
+        payload: {
+          blob,
+          language,
+          autoOrient: options?.autoOrient ?? true,
+          engine: options?.engine ?? 'tesseract',
+        },
       };
       worker.postMessage(req);
     });
@@ -81,4 +116,3 @@ class OcrWorkerClient {
 }
 
 export const ocrClient = new OcrWorkerClient();
-

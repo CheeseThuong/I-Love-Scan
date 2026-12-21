@@ -1,13 +1,34 @@
 import type { OcrLanguage, OcrResult } from '../../types/scanner';
 
+export type OcrProgressStage =
+  | 'downloading-model'
+  | 'loading-cache'
+  | 'initializing'
+  | 'auto-orienting'
+  | 'recognizing';
+
 export interface OcrProgressEvent {
+  stage: OcrProgressStage;
   status: string;
   progress: number; // 0..1
+  fromCache?: boolean;
+  loadedBytes?: number;
+  totalBytes?: number;
 }
 
 export interface OcrRecognizeOptions {
   language: OcrLanguage;
+  /** Automatically detect & rotate sideways/upside-down text (0°/90°/180°/270°) before OCR */
+  autoOrient?: boolean;
   onProgress?: (event: OcrProgressEvent) => void;
+}
+
+export interface OcrRecognizeOutput {
+  result: OcrResult;
+  /** Present when auto-orientation rotated the input image to upright reading direction */
+  rotatedBlob?: Blob;
+  /** Matching 360px JPEG thumbnail for the rotated image */
+  rotatedThumbnailBlob?: Blob;
 }
 
 /**
@@ -22,7 +43,7 @@ export interface IOcrEngine {
   readonly supportedLanguages: readonly OcrLanguage[];
 
   init(language: OcrLanguage, onProgress?: (event: OcrProgressEvent) => void): Promise<void>;
-  recognize(imageBlob: Blob, options: OcrRecognizeOptions): Promise<OcrResult>;
+  recognize(imageBlob: Blob, options: OcrRecognizeOptions): Promise<OcrRecognizeOutput>;
   terminate(): Promise<void>;
 }
 

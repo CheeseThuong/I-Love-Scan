@@ -407,7 +407,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               backBlob: blob,
               backCorners: currentQuad,
               useOnnx: useOnnxRef.current,
-              filter: 'magic-color',
+              filter: 'auto-pro',
             });
 
             const cccdItem: CapturedCameraItem = {

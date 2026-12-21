@@ -1,12 +1,15 @@
-import * as pdfjsLib from 'pdfjs-dist';
 import { MAX_STORAGE_LONG_EDGE } from '../utils/geometry';
 
-let pdfWorkerConfigured = false;
+let pdfjsModulePromise: Promise<typeof import('pdfjs-dist')> | null = null;
 
-function ensurePdfJsWorker(): void {
-  if (pdfWorkerConfigured) return;
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `${window.location.origin}/wasm/pdf.worker.min.mjs`;
-  pdfWorkerConfigured = true;
+async function loadPdfJs(): Promise<typeof import('pdfjs-dist')> {
+  if (!pdfjsModulePromise) {
+    pdfjsModulePromise = import('pdfjs-dist').then((mod) => {
+      mod.GlobalWorkerOptions.workerSrc = `${window.location.origin}/wasm/pdf.worker.min.mjs`;
+      return mod;
+    });
+  }
+  return pdfjsModulePromise;
 }
 
 export interface PdfRenderProgress {
@@ -16,14 +19,14 @@ export interface PdfRenderProgress {
 
 /**
  * Renders every page of an imported PDF file into normalized (<= 2400px long edge)
- * JPEG Blobs using pdfjs-dist (running its parser in pdf.worker.min.mjs).
+ * JPEG Blobs using lazily loaded pdfjs-dist (running its parser in pdf.worker.min.mjs).
  * Never emits Base64 strings.
  */
 export async function renderPdfToBlobs(
   pdfFile: Blob,
   onProgress?: (progress: PdfRenderProgress) => void
 ): Promise<Blob[]> {
-  ensurePdfJsWorker();
+  const pdfjsLib = await loadPdfJs();
 
   const arrayBuffer = await pdfFile.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({
@@ -43,7 +46,10 @@ export async function renderPdfToBlobs(
         const baseViewport = page.getViewport({ scale: 1 });
         // Render around ~200 DPI (scale ~2.5), strictly capped at MAX_STORAGE_LONG_EDGE (2400px)
         const baseLongEdge = Math.max(baseViewport.width, baseViewport.height);
-        const targetLongEdge = Math.min(MAX_STORAGE_LONG_EDGE, Math.max(1600, baseLongEdge * 2.5));
+        const targetLongEdge = Math.min(
+          MAX_STORAGE_LONG_EDGE,
+          Math.max(1600, baseLongEdge * 2.5)
+        );
         const scale = targetLongEdge / Math.max(1, baseLongEdge);
         const viewport = page.getViewport({ scale });
 
@@ -69,7 +75,10 @@ export async function renderPdfToBlobs(
 
         const blob = await new Promise<Blob>((resolve, reject) => {
           canvas.toBlob(
-            (b) => (b ? resolve(b) : reject(new Error(`Không thể xuất Blob cho trang PDF ${pageNum}`))),
+            (b) =>
+              b
+                ? resolve(b)
+                : reject(new Error(`Không thể xuất Blob cho trang PDF ${pageNum}`)),
             'image/jpeg',
             0.92
           );
@@ -88,4 +97,3 @@ export async function renderPdfToBlobs(
 
   return blobs;
 }
-

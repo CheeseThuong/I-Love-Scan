@@ -1,11 +1,21 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Toaster, toast } from 'sonner';
 import {
   Camera,
   Check,
+  CheckCircle2,
   Cpu,
   Crop,
+  Download,
   Edit3,
   FileDown,
   FileText,
@@ -18,9 +28,12 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  PenTool,
   Plus,
+  RefreshCw,
   ScanText,
   Search,
+  Settings,
   Sparkles,
   Sun,
   Trash2,
@@ -35,35 +48,64 @@ import {
   createId,
   deleteDocument,
   deletePages,
+  deleteSignatureAsset,
+  duplicatePages,
   getNextPageOrder,
   getStorageStats,
   renameDocument,
   reorderPages,
   restorePages,
+  saveExportRecord,
+  saveSignatureAsset,
   scannerDb,
   updatePage,
 } from './db/scannerDb';
 import type {
+  FilterMode,
   OcrLanguage,
   RotationAngle,
   ScannerDocument,
   ScannerPage,
+  SignatureAsset,
   VisionEngineStatus,
 } from './types/scanner';
 import { useTheme } from './hooks/useTheme';
+import { usePwaStatus } from './hooks/usePwaStatus';
 import { visionClient } from './services/workers/visionClient';
 import { ocrClient } from './services/workers/ocrClient';
+import { exportClient } from './services/workers/exportClient';
 import { renderPdfToBlobs } from './services/pdfImport';
-import { formatBytes, formatDateTime } from './utils/format';
+import { downloadBlob, formatBytes, formatDateTime } from './utils/format';
+import { suggestDocumentTitleFromOcr } from './utils/autoName';
 import { FULL_IMAGE_QUAD, cloneQuad } from './utils/geometry';
-import { CameraScanner, type CapturedCameraItem } from './components/CameraScanner';
+import type { CapturedCameraItem } from './components/CameraScanner';
+import type { OcrJobProgress } from './components/OcrSplitView';
 import { PageGrid } from './components/PageGrid';
-import { CropEnhanceEditor } from './components/CropEnhanceEditor';
-import { OcrSplitView } from './components/OcrSplitView';
-import { ExportStudio } from './components/ExportStudio';
 import { QuickLookModal } from './components/QuickLookModal';
 
-type WorkspaceTab = 'grid' | 'crop' | 'ocr' | 'export';
+const CameraScanner = lazy(() =>
+  import('./components/CameraScanner').then((m) => ({ default: m.CameraScanner }))
+);
+const CropEnhanceEditor = lazy(() =>
+  import('./components/CropEnhanceEditor').then((m) => ({ default: m.CropEnhanceEditor }))
+);
+const PageAnnotateStudio = lazy(() =>
+  import('./components/PageAnnotateStudio').then((m) => ({ default: m.PageAnnotateStudio }))
+);
+const SignaturePadModal = lazy(() =>
+  import('./components/SignaturePadModal').then((m) => ({ default: m.SignaturePadModal }))
+);
+const OcrSplitView = lazy(() =>
+  import('./components/OcrSplitView').then((m) => ({ default: m.OcrSplitView }))
+);
+const ExportStudio = lazy(() =>
+  import('./components/ExportStudio').then((m) => ({ default: m.ExportStudio }))
+);
+const StorageManagerModal = lazy(() =>
+  import('./components/StorageManagerModal').then((m) => ({ default: m.StorageManagerModal }))
+);
+
+type WorkspaceTab = 'grid' | 'crop' | 'annotate' | 'ocr' | 'export';
 
 interface ProgressState {
   title: string;
@@ -89,6 +131,8 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export function App() {
   const { resolvedTheme, toggleTheme } = useTheme();
+  const { offlineReady, needRefresh, canInstall, promptInstall, applyUpdate } =
+    usePwaStatus();
 
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('grid');
@@ -101,9 +145,12 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [signatureModalOpen, setSignatureModalOpen] = useState(false);
+  const [storageModalOpen, setStorageModalOpen] = useState(false);
 
   const [useOnnx, setUseOnnx] = useState(true);
   const [ocrLanguage, setOcrLanguage] = useState<OcrLanguage>('vie+eng');
+  const [ocrAutoOrient, setOcrAutoOrient] = useState(true);
   const [visionStatus, setVisionStatus] = useState<VisionEngineStatus>({
     opencvReady: false,
     onnxReady: false,
@@ -124,8 +171,7 @@ export function App() {
   const [pendingSkeletonCount, setPendingSkeletonCount] = useState(0);
   const [progressHud, setProgressHud] = useState<ProgressState | null>(null);
   const [ocrRunning, setOcrRunning] = useState(false);
-  const [ocrStatusText, setOcrStatusText] = useState('');
-  const [ocrProgress, setOcrProgress] = useState(0);
+  const [ocrJob, setOcrJob] = useState<OcrJobProgress | null>(null);
   const [undoStack, setUndoStack] = useState<UndoAction[]>([]);
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -209,10 +255,16 @@ export function App() {
     []
   );
 
+  const signatures = useLiveQuery(
+    () => scannerDb.signatures.orderBy('createdAt').reverse().toArray(),
+    [],
+    [] as SignatureAsset[]
+  );
+
   const storageStats = useLiveQuery(
     () => getStorageStats(),
-    [documents.length, activePages.length, activeExports.length],
-    { documentCount: 0, pageCount: 0, exportCount: 0, totalBytes: 0 }
+    [documents.length, activePages.length, activeExports.length, signatures.length],
+    { documentCount: 0, pageCount: 0, exportCount: 0, signatureCount: 0, totalBytes: 0 }
   );
 
   // Reset multi-select when switching active document
@@ -343,7 +395,7 @@ export function App() {
 
   const ingestBlobs = useCallback(
     async (
-      items: Array<{ blob: Blob; isFromPdf?: boolean }>,
+      items: Array<{ blob: Blob; isFromPdf?: boolean; sourceLabel?: string }>,
       targetDoc?: ScannerDocument
     ) => {
       if (items.length === 0) return;
@@ -359,15 +411,17 @@ export function App() {
             title: `Đang xử lý trang ${i + 1} / ${items.length}`,
             detail: item.isFromPdf
               ? 'Đang chuẩn hóa & dựng thumbnail 360px...'
-              : 'Đang dò 4 góc ONNX + OpenCV & cắt phối cảnh...',
+              : 'Tự dò 4 góc -> Tỷ lệ 3D -> Cân phẳng & khử nghiêng...',
             progress: (i + 0.35) / items.length,
           });
 
+          const shouldAutoRectify = !item.isFromPdf;
           const processed = await visionClient.ingestAndDetect({
             blob: item.blob,
             useOnnx: item.isFromPdf ? false : useOnnx,
             autoWarp: !item.isFromPdf,
-            filter: item.isFromPdf ? 'original' : 'magic-color',
+            autoRectify: shouldAutoRectify,
+            filter: item.isFromPdf ? 'original' : 'auto-pro',
           });
 
           const now = Date.now();
@@ -385,9 +439,13 @@ export function App() {
             corners: processed.detection.corners,
             detectionMethod: item.isFromPdf ? 'full-frame' : processed.detection.method,
             detectionConfidence: item.isFromPdf ? 1 : processed.detection.confidence,
-            filter: item.isFromPdf ? 'original' : 'magic-color',
+            autoRectify: shouldAutoRectify,
+            rectification: processed.rectification,
+            sourceLabel: item.sourceLabel,
+            filter: item.isFromPdf ? 'original' : 'auto-pro',
             brightness: 0,
             contrast: 0,
+            antiGlare: 50,
             rotation: 0,
             createdAt: now,
             updatedAt: now,
@@ -420,7 +478,7 @@ export function App() {
       if (files.length === 0) return;
 
       const doc = await ensureActiveDocument();
-      const queue: Array<{ blob: Blob; isFromPdf?: boolean }> = [];
+      const queue: Array<{ blob: Blob; isFromPdf?: boolean; sourceLabel?: string }> = [];
 
       try {
         for (const file of files) {
@@ -429,6 +487,7 @@ export function App() {
           const isImage =
             file.type.startsWith('image/') ||
             /\.(jpe?g|png|webp|bmp|gif)$/i.test(file.name);
+          const shortBase = file.name.replace(/\.[^.]+$/, '').slice(0, 18);
 
           if (isPdf) {
             setPendingSkeletonCount((c) => Math.max(c, 3));
@@ -445,11 +504,15 @@ export function App() {
                 progress: currentPage / Math.max(1, totalPages),
               });
             });
-            for (const b of pdfBlobs) {
-              queue.push({ blob: b, isFromPdf: true });
-            }
+            pdfBlobs.forEach((b, pIdx) => {
+              queue.push({
+                blob: b,
+                isFromPdf: true,
+                sourceLabel: `${shortBase} p${pIdx + 1}`,
+              });
+            });
           } else if (isImage) {
-            queue.push({ blob: file, isFromPdf: false });
+            queue.push({ blob: file, isFromPdf: false, sourceLabel: shortBase });
           }
         }
 
@@ -500,9 +563,22 @@ export function App() {
             corners: cloneQuad(FULL_IMAGE_QUAD),
             detectionMethod: 'full-frame',
             detectionConfidence: 1,
-            filter: 'magic-color',
+            autoRectify: true,
+            rectification: {
+              autoRectified: true,
+              trueAspectMethod: 'zhang-he',
+              realAspectRatio: Number((item.precomposed.width / Math.max(1, item.precomposed.height)).toFixed(3)),
+              snappedPaperLabel: 'A4 dọc',
+              dewarped: false,
+              dewarpMaxBowPx: 0,
+              orientationRotated90: false,
+              deskewAngleDeg: 0,
+              illuminationFlattened: true,
+            },
+            filter: 'auto-pro',
             brightness: 0,
             contrast: 0,
+            antiGlare: 50,
             rotation: 0,
             createdAt: now,
             updatedAt: now,
@@ -606,9 +682,11 @@ export function App() {
           const result = await visionClient.warpAndEnhance({
             originalBlob: page.originalBlob,
             corners: page.corners,
+            autoRectify: page.autoRectify ?? true,
             filter: page.filter,
             brightness: page.brightness,
             contrast: page.contrast,
+            antiGlare: page.antiGlare ?? 50,
             rotation: nextRot,
           });
           await updatePage(page.id, {
@@ -617,6 +695,7 @@ export function App() {
             thumbnailBlob: result.thumbnailBlob,
             width: result.width,
             height: result.height,
+            rectification: result.rectification,
           });
         }
       } catch (err) {
@@ -662,32 +741,365 @@ export function App() {
     [activeDoc, activePages, pushUndo]
   );
 
+  const handleReprocessPages = useCallback(
+    async (pageIds: string[]) => {
+      const targets = activePages.filter((p) => pageIds.includes(p.id));
+      if (targets.length === 0) return;
+
+      pushUndo({ kind: 'update-pages', previousSnapshots: targets });
+
+      let lowResCount = 0;
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          const page = targets[i];
+          const origLong = Math.max(
+            page.originalWidth || page.width,
+            page.originalHeight || page.height
+          );
+          if (origLong > 0 && origLong < 500) {
+            lowResCount++;
+          }
+          setProgressHud({
+            title: `Xử lý lại trang ${i + 1} / ${targets.length} (Flatbed v4)`,
+            detail: 'Single-Pass Homography + Self-Verified Deskew + Flatbed Auto Pro...',
+            progress: (i + 0.35) / targets.length,
+          });
+
+          const det = await visionClient.detectCorners(page.originalBlob, useOnnx);
+          const result = await visionClient.warpAndEnhance({
+            originalBlob: page.originalBlob,
+            corners: det.corners,
+            autoRectify: true,
+            filter: 'auto-pro',
+            brightness: 0,
+            contrast: 0,
+            antiGlare: 50,
+            rotation: page.rotation,
+          });
+
+          await updatePage(page.id, {
+            corners: det.corners,
+            detectionMethod: det.method,
+            detectionConfidence: det.confidence,
+            autoRectify: true,
+            filter: 'auto-pro',
+            brightness: 0,
+            contrast: 0,
+            antiGlare: 50,
+            processedBlob: result.processedBlob,
+            thumbnailBlob: result.thumbnailBlob,
+            width: result.width,
+            height: result.height,
+            rectification: result.rectification,
+          });
+        }
+        if (lowResCount > 0) {
+          toast.warning(
+            `Có ${lowResCount} trang cũ có ảnh gốc < 500px trong DB. Hãy tải lại tệp ảnh gốc để đạt độ nét Flatbed 2800px tối đa.`
+          );
+        } else {
+          toast.success(
+            `Đã xử lý lại ${targets.length} trang bằng Flatbed Vision Engine v4.`
+          );
+        }
+      } catch (err) {
+        toast.error(
+          `Lỗi xử lý lại trang: ${err instanceof Error ? err.message : 'Không xác định'}`
+        );
+      } finally {
+        setProgressHud(null);
+      }
+    },
+    [activePages, pushUndo, useOnnx]
+  );
+
+  const handleBatchFilterPages = useCallback(
+    async (pageIds: string[], filter: FilterMode) => {
+      const targets = activePages.filter((p) => pageIds.includes(p.id));
+      if (targets.length === 0) return;
+      pushUndo({ kind: 'update-pages', previousSnapshots: targets });
+
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          const page = targets[i];
+          setProgressHud({
+            title: `Áp bộ lọc (${i + 1} / ${targets.length})`,
+            detail: `Đang xử lý trong OpenCV Worker...`,
+            progress: (i + 0.5) / targets.length,
+          });
+          const result = await visionClient.warpAndEnhance({
+            originalBlob: page.originalBlob,
+            corners: page.corners,
+            autoRectify: page.autoRectify ?? true,
+            filter,
+            brightness: page.brightness,
+            contrast: page.contrast,
+            antiGlare: page.antiGlare ?? 50,
+            rotation: page.rotation,
+          });
+          await updatePage(page.id, {
+            filter,
+            processedBlob: result.processedBlob,
+            thumbnailBlob: result.thumbnailBlob,
+            width: result.width,
+            height: result.height,
+            rectification: result.rectification,
+          });
+        }
+        toast.success(`Đã áp bộ lọc cho ${targets.length} trang.`);
+      } catch (err) {
+        toast.error(`Lỗi áp bộ lọc: ${err instanceof Error ? err.message : ''}`);
+      } finally {
+        setProgressHud(null);
+      }
+    },
+    [activePages, pushUndo]
+  );
+
+  const handleDuplicatePages = useCallback(
+    async (pageIds: string[]) => {
+      const created = await duplicatePages(pageIds);
+      if (created.length > 0) {
+        toast.success(`Đã nhân bản ${created.length} trang.`);
+      }
+    },
+    []
+  );
+
+  const handleExtractSelectedPdf = useCallback(
+    async (pageIds: string[]) => {
+      if (!activeDoc) return;
+      const selected = activePages.filter((p) => pageIds.includes(p.id));
+      if (selected.length === 0) return;
+
+      setProgressHud({
+        title: `Đang trích xuất ${selected.length} trang sang PDF mới`,
+        detail: 'export.worker.ts (@cantoo/pdf-lib)',
+        progress: 0.15,
+      });
+
+      try {
+        const output = await exportClient.exportPdf(
+          selected.map((p) => ({
+            id: p.id,
+            processedBlob: p.processedBlob,
+            width: p.width,
+            height: p.height,
+            ocrResult: p.ocrResult,
+            editedText: p.editedText,
+            redactions: p.redactions,
+            annotations: p.annotations,
+          })),
+          {
+            title: `${activeDoc.title}-trich-${selected.length}-trang`,
+            searchable: selected.some((p) => Boolean(p.ocrResult)),
+            pageSize: 'a4',
+            margin: 'small',
+            orientation: 'auto',
+            compression: 'balanced',
+            watermarkText: '',
+            watermarkOpacity: 0.18,
+            watermarkTiled: false,
+            watermarkColor: '#4f46e5',
+            showPageNumbers: true,
+            pageNumberPosition: 'bottom-center',
+            pageNumberFormat: 'trang-slash',
+            pageNumberPrefix: 'Trang',
+            pageNumberFontSize: 10,
+            pageNumberColor: '#334155',
+            skipCoverPage: false,
+            headerText: '',
+            footerText: '',
+            stripMetadata: true,
+            userPassword: '',
+            ownerPassword: '',
+            blockPrinting: false,
+            blockCopying: false,
+            blockModifying: false,
+          },
+          signatures.map((s) => ({ id: s.id, blob: s.blob })),
+          (ev) =>
+            setProgressHud({
+              title: 'Đang trích xuất PDF mới',
+              detail: ev.status,
+              progress: ev.progress,
+            })
+        );
+
+        await saveExportRecord({
+          id: createId('exp'),
+          documentId: activeDoc.id,
+          format: 'pdf',
+          fileName: output.fileName,
+          blob: output.blob,
+          size: output.blob.size,
+          originalSize: output.originalBytes,
+          pageCount: selected.length,
+          createdAt: Date.now(),
+        });
+        downloadBlob(output.blob, output.fileName);
+        toast.success(
+          `Đã trích xuất "${output.fileName}" (${formatBytes(output.blob.size)}).`
+        );
+      } catch (err) {
+        toast.error(`Lỗi trích xuất PDF: ${err instanceof Error ? err.message : ''}`);
+      } finally {
+        setProgressHud(null);
+      }
+    },
+    [activeDoc, activePages, signatures]
+  );
+
+  const handleComposeCccdBlobs = useCallback(
+    async (frontBlob: Blob, backBlob: Blob) => {
+      const doc = await ensureActiveDocument();
+      setProgressHud({
+        title: 'Đang ghép 2 mặt CCCD lên trang A4',
+        detail: 'OpenCV cắt phẳng chuẩn ISO 7810 ID-1...',
+        progress: 0.45,
+      });
+      try {
+        const composed = await visionClient.composeCccd({
+          frontBlob,
+          backBlob,
+          useOnnx,
+          filter: 'auto-pro',
+        });
+        const nextOrder = await getNextPageOrder(doc.id);
+        const now = Date.now();
+        const cccdPage: ScannerPage = {
+          id: createId('pg'),
+          documentId: doc.id,
+          order: nextOrder,
+          originalBlob: composed.originalBlob,
+          processedBlob: composed.processedBlob,
+          thumbnailBlob: composed.thumbnailBlob,
+          originalWidth: composed.width,
+          originalHeight: composed.height,
+          width: composed.width,
+          height: composed.height,
+          corners: cloneQuad(FULL_IMAGE_QUAD),
+          detectionMethod: 'full-frame',
+          detectionConfidence: 1,
+          autoRectify: true,
+          sourceLabel: 'CCCD 2 mặt A4',
+          rectification: {
+            autoRectified: true,
+            trueAspectMethod: 'zhang-he',
+            realAspectRatio: Number((composed.width / Math.max(1, composed.height)).toFixed(3)),
+            snappedPaperLabel: 'A4 dọc',
+            dewarped: false,
+            dewarpMaxBowPx: 0,
+            orientationRotated90: false,
+            deskewAngleDeg: 0,
+            illuminationFlattened: true,
+          },
+          filter: 'magic-color',
+          brightness: 0,
+          contrast: 0,
+          rotation: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await addPage(cccdPage);
+        setPrimaryPageId(cccdPage.id);
+        setActiveTab('grid');
+        toast.success(`Đã tạo trang ghép 2 mặt CCCD A4 (${composed.durationMs}ms).`);
+      } finally {
+        setProgressHud(null);
+      }
+    },
+    [ensureActiveDocument, useOnnx]
+  );
+
+  const handleComposeCccdSelected = useCallback(
+    async ([frontId, backId]: [string, string]) => {
+      const front = activePages.find((p) => p.id === frontId);
+      const back = activePages.find((p) => p.id === backId);
+      if (!front || !back) return;
+      await handleComposeCccdBlobs(front.originalBlob, back.originalBlob);
+    },
+    [activePages, handleComposeCccdBlobs]
+  );
+
+  const maybeSuggestSmartRename = useCallback(
+    (doc: ScannerDocument | null, ocrText: string) => {
+      if (!doc || !ocrText.trim()) return;
+      const suggestion = suggestDocumentTitleFromOcr(ocrText);
+      if (!suggestion || suggestion.fileName === doc.title) return;
+      // Show a crisp non-intrusive toast with 1-click apply when document still has default title
+      if (doc.title.startsWith('Tài liệu quét')) {
+        toast(`Gợi ý đặt tên: ${suggestion.fileName}`, {
+          action: {
+            label: 'Đặt tên',
+            onClick: () => {
+              void renameDocument(doc.id, suggestion.fileName);
+              toast.success(`Đã đổi tên tài liệu thành "${suggestion.fileName}".`);
+            },
+          },
+          duration: 8000,
+        });
+      }
+    },
+    []
+  );
+
   const handleRunSingleOcr = useCallback(
     async (page: ScannerPage, lang: OcrLanguage) => {
       setOcrRunning(true);
-      setOcrStatusText('Đang khởi chạy Tesseract.js trong ocr.worker.ts...');
-      setOcrProgress(0.05);
+      setOcrJob({
+        stage: 'downloading-model',
+        status: 'Đang kiểm tra bộ nhớ Offline cho gói ngôn ngữ OCR...',
+        progress: 0.04,
+        currentPage: 1,
+        totalPages: 1,
+      });
       try {
-        const result = await ocrClient.recognize(page.processedBlob, lang, (ev) => {
-          setOcrStatusText(ev.status);
-          setOcrProgress(ev.progress);
+        const output = await ocrClient.recognize(page.processedBlob, lang, {
+          autoOrient: ocrAutoOrient,
+          onProgress: (ev) => {
+            setOcrJob({
+              stage: ev.stage,
+              status: ev.status,
+              progress: ev.progress,
+              currentPage: 1,
+              totalPages: 1,
+              fromCache: ev.fromCache,
+              loadedBytes: ev.loadedBytes,
+              totalBytes: ev.totalBytes,
+            });
+          },
         });
-        await updatePage(page.id, {
+        const { result, rotatedBlob, rotatedThumbnailBlob } = output;
+        const pageChanges: Partial<ScannerPage> = {
           ocrResult: result,
           editedText: result.fullText,
-        });
+        };
+        if (rotatedBlob && rotatedThumbnailBlob && result.appliedRotationDeg) {
+          pageChanges.processedBlob = rotatedBlob;
+          pageChanges.thumbnailBlob = rotatedThumbnailBlob;
+          pageChanges.width = result.imageWidth;
+          pageChanges.height = result.imageHeight;
+          pageChanges.rotation = ((page.rotation + result.appliedRotationDeg) %
+            360) as RotationAngle;
+        }
+        await updatePage(page.id, pageChanges);
+
+        const orientNote = result.appliedRotationDeg
+          ? ` · Tự xoay +${result.appliedRotationDeg}°`
+          : '';
         toast.success(
-          `OCR xong: ${result.words.length} từ · Tin cậy ${Math.round(result.confidence)}%`
+          `OCR xong: ${result.words.length} từ · Tin cậy ${Math.round(result.confidence)}%${orientNote}`
         );
+        maybeSuggestSmartRename(activeDoc, result.fullText);
       } catch (err) {
         toast.error(`Lỗi OCR: ${err instanceof Error ? err.message : 'Không xác định'}`);
       } finally {
         setOcrRunning(false);
-        setOcrStatusText('');
-        setOcrProgress(0);
+        setOcrJob(null);
       }
     },
-    []
+    [activeDoc, maybeSuggestSmartRename, ocrAutoOrient]
   );
 
   const handleRunBatchOcr = useCallback(
@@ -700,42 +1112,74 @@ export function App() {
 
       const lang = langOverride ?? ocrLanguage;
       setOcrRunning(true);
+      let firstRecognizedText = '';
       try {
         for (let i = 0; i < targets.length; i++) {
           const p = targets[i];
-          setOcrStatusText(`Trang ${i + 1}/${targets.length}: Đang nhận diện OCR (${lang})...`);
-          setOcrProgress(i / targets.length);
+          setOcrJob({
+            stage: i === 0 ? 'downloading-model' : 'auto-orienting',
+            status: `Trang ${i + 1}/${targets.length}: Đang chuẩn bị nhận diện OCR (${lang})...`,
+            progress: i / targets.length,
+            currentPage: i + 1,
+            totalPages: targets.length,
+          });
           setProgressHud({
             title: `Đang OCR trang ${i + 1} / ${targets.length}`,
             detail: `Ngôn ngữ ${lang} · ocr.worker.ts`,
             progress: i / targets.length,
           });
-          const result = await ocrClient.recognize(p.processedBlob, lang, (ev) => {
-            setOcrStatusText(`Trang ${i + 1}/${targets.length}: ${ev.status}`);
-            const totalProg = (i + ev.progress) / targets.length;
-            setOcrProgress(totalProg);
-            setProgressHud({
-              title: `Đang OCR trang ${i + 1} / ${targets.length}`,
-              detail: ev.status,
-              progress: totalProg,
-            });
+
+          const output = await ocrClient.recognize(p.processedBlob, lang, {
+            autoOrient: ocrAutoOrient,
+            onProgress: (ev) => {
+              const totalProg = (i + ev.progress) / targets.length;
+              setOcrJob({
+                stage: ev.stage,
+                status: ev.status,
+                progress: totalProg,
+                currentPage: i + 1,
+                totalPages: targets.length,
+                fromCache: ev.fromCache,
+                loadedBytes: ev.loadedBytes,
+                totalBytes: ev.totalBytes,
+              });
+              setProgressHud({
+                title: `Đang OCR trang ${i + 1} / ${targets.length}`,
+                detail: ev.status,
+                progress: totalProg,
+              });
+            },
           });
-          await updatePage(p.id, {
+
+          const { result, rotatedBlob, rotatedThumbnailBlob } = output;
+          const pageChanges: Partial<ScannerPage> = {
             ocrResult: result,
             editedText: result.fullText,
-          });
+          };
+          if (rotatedBlob && rotatedThumbnailBlob && result.appliedRotationDeg) {
+            pageChanges.processedBlob = rotatedBlob;
+            pageChanges.thumbnailBlob = rotatedThumbnailBlob;
+            pageChanges.width = result.imageWidth;
+            pageChanges.height = result.imageHeight;
+            pageChanges.rotation = ((p.rotation + result.appliedRotationDeg) %
+              360) as RotationAngle;
+          }
+          await updatePage(p.id, pageChanges);
+          if (!firstRecognizedText && result.fullText.trim()) {
+            firstRecognizedText = result.fullText;
+          }
         }
         toast.success(`Đã nhận diện OCR cho ${targets.length} trang.`);
+        maybeSuggestSmartRename(activeDoc, firstRecognizedText);
       } catch (err) {
         toast.error(`Lỗi OCR hàng loạt: ${err instanceof Error ? err.message : ''}`);
       } finally {
         setOcrRunning(false);
-        setOcrStatusText('');
-        setOcrProgress(0);
+        setOcrJob(null);
         setProgressHud(null);
       }
     },
-    [activePages, ocrLanguage]
+    [activeDoc, activePages, maybeSuggestSmartRename, ocrAutoOrient, ocrLanguage]
   );
 
   // ==================== DESKTOP KEYBOARD SHORTCUTS ====================
@@ -1064,15 +1508,23 @@ export function App() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between px-1 text-zinc-500 tabular-nums">
+        <button
+          type="button"
+          onClick={() => {
+            setStorageModalOpen(true);
+            setMobileDrawerOpen(false);
+          }}
+          className="w-full flex items-center justify-between rounded-lg px-2 py-1.5 text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition tabular-nums"
+          title="Mở trung tâm Quản lý dung lượng Offline & Sao lưu"
+        >
           <span className="inline-flex items-center gap-1.5">
-            <HardDrive className="h-3.5 w-3.5" />
-            IndexedDB Blob
+            <HardDrive className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            Bộ nhớ Offline
           </span>
           <span className="font-medium text-zinc-700 dark:text-zinc-300">
             {storageStats.pageCount} trang · {formatBytes(storageStats.totalBytes)}
           </span>
-        </div>
+        </button>
       </div>
     </div>
   );
@@ -1135,9 +1587,44 @@ export function App() {
             )}
 
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
-                {activeDoc ? activeDoc.title : 'I Love Scan'}
-              </h1>
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                  {activeDoc ? activeDoc.title : 'I Love Scan'}
+                </h1>
+
+                {/* Header Offline-Ready Status Indicator */}
+                <span
+                  className={`hidden md:inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    !isOnline
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : offlineReady
+                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400'
+                  }`}
+                  title={
+                    offlineReady
+                      ? 'Ứng dụng, font tiếng Việt & WASM đã được lưu đệm Workbox — hoạt động 100% không cần mạng'
+                      : 'Tất cả xử lý chạy cục bộ trên trình duyệt'
+                  }
+                >
+                  {!isOnline ? (
+                    <>
+                      <WifiOff className="h-2.5 w-2.5" />
+                      Đang ngoại tuyến
+                    </>
+                  ) : offlineReady ? (
+                    <>
+                      <CheckCircle2 className="h-2.5 w-2.5" />
+                      Sẵn sàng ngoại tuyến
+                    </>
+                  ) : (
+                    <>
+                      <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
+                      Cục bộ 100%
+                    </>
+                  )}
+                </span>
+              </div>
               <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 tabular-nums">
                 <span>{activePages.length} trang</span>
                 <span className="hidden sm:inline">·</span>
@@ -1151,8 +1638,9 @@ export function App() {
             {[
               { id: 'grid' as const, label: 'Lưới trang', icon: LayoutGrid },
               { id: 'crop' as const, label: 'Chỉnh sửa', icon: Crop },
+              { id: 'annotate' as const, label: 'Che mờ & Ký', icon: PenTool },
               { id: 'ocr' as const, label: 'OCR Chia đôi', icon: ScanText },
-              { id: 'export' as const, label: 'Xuất tệp', icon: FileDown },
+              { id: 'export' as const, label: 'Pro PDF Studio', icon: FileDown },
             ].map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -1178,8 +1666,37 @@ export function App() {
             })}
           </nav>
 
-          {/* Right Quick Actions: Undo, Light/Dark Toggle, Import, Camera */}
+          {/* Right Quick Actions: PWA Install/Update, Undo, Storage Settings, Light/Dark, Import, Camera */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {needRefresh && (
+              <button
+                type="button"
+                onClick={() => void applyUpdate()}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-950/40 dark:text-indigo-300 transition"
+                title="Có phiên bản Offline mới — nhấn để cập nhật"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Cập nhật</span>
+              </button>
+            )}
+
+            {canInstall && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const outcome = await promptInstall();
+                  if (outcome === 'accepted') {
+                    toast.success('Đã cài đặt I Love Scan thành ứng dụng PWA.');
+                  }
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-950/40 dark:text-indigo-300 transition"
+                title="Cài đặt ứng dụng PWA để mở nhanh và dùng ngoại tuyến"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Cài đặt PWA</span>
+              </button>
+            )}
+
             {undoStack.length > 0 && (
               <button
                 type="button"
@@ -1191,6 +1708,16 @@ export function App() {
                 <span className="hidden xl:inline">Hoàn tác</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setStorageModalOpen(true)}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
+              title="Cài đặt & Quản lý dung lượng Offline"
+              aria-label="Quản lý dung lượng Offline"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
 
             <button
               type="button"
@@ -1247,11 +1774,20 @@ export function App() {
                 setPrimaryPageId(id);
                 setActiveTab('crop');
               }}
+              onOpenAnnotateStudio={(id) => {
+                setPrimaryPageId(id);
+                setActiveTab('annotate');
+              }}
               onOpenOcrSplit={(id) => {
                 setPrimaryPageId(id);
                 setActiveTab('ocr');
               }}
               onRotatePages={(ids) => void handleRotatePages(ids)}
+              onReprocessPages={(ids) => void handleReprocessPages(ids)}
+              onBatchFilterPages={(ids, filter) => void handleBatchFilterPages(ids, filter)}
+              onExtractSelectedPdf={(ids) => void handleExtractSelectedPdf(ids)}
+              onDuplicatePages={(ids) => void handleDuplicatePages(ids)}
+              onComposeCccdSelected={(pair) => void handleComposeCccdSelected(pair)}
               onDeletePages={(ids) => void handleDeletePagesWithUndo(ids)}
               onOcrPages={(ids) => void handleRunBatchOcr(ocrLanguage, ids)}
               onReorderPages={(orderedIds) => void handleReorderPagesWithUndo(orderedIds)}
@@ -1263,14 +1799,16 @@ export function App() {
 
           {activeTab === 'crop' &&
             (primaryPage ? (
-              <CropEnhanceEditor
-                page={primaryPage}
-                pageNumber={primaryPageIndex + 1}
-                totalPages={activePages.length}
-                useOnnx={useOnnx}
-                onSavePage={handleSavePageWithUndo}
-                onNavigatePage={handleNavigatePage}
-              />
+              <Suspense fallback={<LazyViewFallback label="Đang mở trình chỉnh sửa..." />}>
+                <CropEnhanceEditor
+                  page={primaryPage}
+                  pageNumber={primaryPageIndex + 1}
+                  totalPages={activePages.length}
+                  useOnnx={useOnnx}
+                  onSavePage={handleSavePageWithUndo}
+                  onNavigatePage={handleNavigatePage}
+                />
+              </Suspense>
             ) : (
               <EmptyPagePrompt
                 title="Chưa có trang để chỉnh sửa"
@@ -1279,24 +1817,58 @@ export function App() {
               />
             ))}
 
+          {activeTab === 'annotate' &&
+            (primaryPage ? (
+              <Suspense fallback={<LazyViewFallback label="Đang mở công cụ Che mờ & Ký..." />}>
+                <PageAnnotateStudio
+                  page={primaryPage}
+                  pageNumber={primaryPageIndex + 1}
+                  totalPages={activePages.length}
+                  signatures={signatures}
+                  onUpdatePage={handleSavePageWithUndo}
+                  onOpenSignatureModal={() => setSignatureModalOpen(true)}
+                  onDeleteSignature={async (sigId) => {
+                    await deleteSignatureAsset(sigId);
+                    toast('Đã xóa chữ ký khỏi kho.');
+                  }}
+                  onNavigatePage={handleNavigatePage}
+                />
+              </Suspense>
+            ) : (
+              <EmptyPagePrompt
+                title="Chưa có trang để che mờ hoặc chèn chữ ký"
+                onOpenCamera={() => setCameraOpen(true)}
+                onUploadClick={() => fileInputRef.current?.click()}
+              />
+            ))}
+
           {activeTab === 'ocr' &&
             (primaryPage ? (
-              <OcrSplitView
-                page={primaryPage}
-                pageNumber={primaryPageIndex + 1}
-                totalPages={activePages.length}
-                language={ocrLanguage}
-                onChangeLanguage={setOcrLanguage}
-                onRunPageOcr={handleRunSingleOcr}
-                onRunBatchOcr={(lang) => handleRunBatchOcr(lang)}
-                onUpdateEditedText={async (pageId, text) => {
-                  await updatePage(pageId, { editedText: text });
-                }}
-                onNavigatePage={handleNavigatePage}
-                ocrRunning={ocrRunning}
-                ocrStatusText={ocrStatusText}
-                ocrProgress={ocrProgress}
-              />
+              <Suspense fallback={<LazyViewFallback label="Đang mở giao diện đối chiếu OCR..." />}>
+                <OcrSplitView
+                  documentTitle={activeDoc?.title ?? ''}
+                  page={primaryPage}
+                  pageNumber={primaryPageIndex + 1}
+                  totalPages={activePages.length}
+                  language={ocrLanguage}
+                  autoOrient={ocrAutoOrient}
+                  onChangeLanguage={setOcrLanguage}
+                  onChangeAutoOrient={setOcrAutoOrient}
+                  onRunPageOcr={handleRunSingleOcr}
+                  onRunBatchOcr={(lang) => handleRunBatchOcr(lang)}
+                  onUpdateEditedText={async (pageId, text) => {
+                    await updatePage(pageId, { editedText: text });
+                  }}
+                  onApplyDocumentTitle={async (nextTitle) => {
+                    if (!activeDoc) return;
+                    await renameDocument(activeDoc.id, nextTitle);
+                    toast.success(`Đã đổi tên tài liệu thành "${nextTitle}".`);
+                  }}
+                  onNavigatePage={handleNavigatePage}
+                  ocrRunning={ocrRunning}
+                  ocrJob={ocrJob}
+                />
+              </Suspense>
             ) : (
               <EmptyPagePrompt
                 title="Chưa có trang để nhận diện OCR"
@@ -1307,14 +1879,19 @@ export function App() {
 
           {activeTab === 'export' &&
             (activeDoc ? (
-              <ExportStudio
-                document={activeDoc}
-                pages={activePages}
-                exportHistory={activeExports}
-                onRunBatchOcr={() => handleRunBatchOcr()}
-                batchOcrRunning={ocrRunning}
-                onNotify={(msg) => toast.success(msg)}
-              />
+              <Suspense fallback={<LazyViewFallback label="Đang mở Pro PDF Studio..." />}>
+                <ExportStudio
+                  document={activeDoc}
+                  pages={activePages}
+                  signatures={signatures}
+                  exportHistory={activeExports}
+                  onRunBatchOcr={() => handleRunBatchOcr()}
+                  onImportMoreFiles={() => fileInputRef.current?.click()}
+                  onComposeCccdBlobs={handleComposeCccdBlobs}
+                  batchOcrRunning={ocrRunning}
+                  onNotify={(msg) => toast.success(msg)}
+                />
+              </Suspense>
             ) : (
               <EmptyPagePrompt
                 title="Hãy tạo hoặc nhập tài liệu trước khi xuất PDF / Word"
@@ -1440,11 +2017,38 @@ export function App() {
 
       {/* Fullscreen AI Camera */}
       {cameraOpen && (
-        <CameraScanner
-          useOnnx={useOnnx}
-          onComplete={(items) => void handleCameraComplete(items)}
-          onClose={() => setCameraOpen(false)}
-        />
+        <Suspense fallback={<LazyModalFallback />}>
+          <CameraScanner
+            useOnnx={useOnnx}
+            onComplete={(items) => void handleCameraComplete(items)}
+            onClose={() => setCameraOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* Signature / Stamp Creator Modal */}
+      {signatureModalOpen && (
+        <Suspense fallback={<LazyModalFallback />}>
+          <SignaturePadModal
+            onSave={async (asset) => {
+              await saveSignatureAsset(asset);
+              toast.success(`Đã lưu "${asset.name}" vào kho chữ ký.`);
+            }}
+            onClose={() => setSignatureModalOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* Offline Storage & Backup/Restore Center */}
+      {storageModalOpen && (
+        <Suspense fallback={<LazyModalFallback />}>
+          <StorageManagerModal
+            offlineReady={offlineReady}
+            onClose={() => setStorageModalOpen(false)}
+            onNotify={(msg) => toast.success(msg)}
+            onError={(msg) => toast.error(msg)}
+          />
+        </Suspense>
       )}
 
       {/* Apple Preview Quick Look Fullscreen Modal (Space) */}
@@ -1458,6 +2062,7 @@ export function App() {
           }}
           onClose={() => setQuickLookPageId(null)}
           onRotate={(p) => void handleRotatePages([p.id])}
+          onReprocess={(p) => void handleReprocessPages([p.id])}
           onOpenCrop={(id) => {
             setPrimaryPageId(id);
             setActiveTab('crop');
@@ -1486,6 +2091,22 @@ export function App() {
     </div>
   );
 }
+
+const LazyViewFallback: React.FC<{ label: string }> = ({ label }) => (
+  <div className="canvas-dot-grid flex h-full items-center justify-center gap-2 text-xs text-zinc-500">
+    <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
+    <span>{label}</span>
+  </div>
+);
+
+const LazyModalFallback: React.FC = () => (
+  <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 backdrop-blur-xs">
+    <div className="studio-glass flex items-center gap-2 px-4 py-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
+      <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
+      <span>Đang tải...</span>
+    </div>
+  </div>
+);
 
 const EmptyPagePrompt: React.FC<{
   title: string;

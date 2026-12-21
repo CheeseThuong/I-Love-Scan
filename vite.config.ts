@@ -15,12 +15,7 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
-      includeAssets: [
-        'favicon.svg',
-        'icons/icon-192.png',
-        'icons/icon-512.png',
-        'fonts/Roboto-Regular.ttf',
-      ],
+      includeAssets: [],
       manifest: {
         name: 'I Love Scan — Smart Document Scanner',
         short_name: 'I Love Scan',
@@ -49,13 +44,31 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
-        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,ttf,woff2,wasm,onnx,gz}'],
+        // Precache App Shell, JS/CSS, Vietnamese TTF font, WASM engines & ONNX model.
+        // OCR traineddata packs (*.traineddata.gz) are intentionally excluded here and
+        // lazy-cached via Runtime Caching (`scanner-ocr-tessdata-v1`) on first OCR activation.
+        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,ttf,woff2,wasm,onnx}'],
+        globIgnores: ['tessdata/**'],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
         runtimeCaching: [
           {
-            urlPattern: /^\/(wasm|models|tessdata|fonts)\/.*/i,
+            urlPattern: /\/tessdata\/.*\.traineddata\.gz$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'scanner-ocr-tessdata-v1',
+              expiration: {
+                maxEntries: 12,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
+            urlPattern: /^\/(wasm|models|fonts)\/.*/i,
             handler: 'CacheFirst',
             options: {
               cacheName: 'scanner-offline-assets-v1',
@@ -97,6 +110,18 @@ export default defineConfig({
   build: {
     target: 'es2022',
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('pdfjs-dist')) return 'vendor-pdfjs';
+          if (id.includes('@dnd-kit')) return 'vendor-dnd';
+          if (id.includes('dexie')) return 'vendor-dexie';
+          if (id.includes('lucide-react') || id.includes('sonner')) return 'vendor-ui';
+          if (id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
+          return undefined;
+        },
+      },
+    },
   },
 });
-
