@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Aperture,
   Camera,
   Check,
   CreditCard,
@@ -11,11 +12,13 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Smartphone,
   Sparkles,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
+import { getDeviceProfile } from '../core/deviceProfile';
 import type {
   CameraCaptureMode,
   LiveFrameAnalysis,
@@ -28,6 +31,7 @@ import {
   DEFAULT_AUTO_CAPTURE_CONFIG,
   type AutoCaptureSnapshot,
 } from '../utils/autoCapture';
+import { releaseCanvas, triggerHaptic } from '../utils/canvasMemory';
 import { QuadEmaSmoother } from '../utils/quadSmoother';
 import { BlobImage } from './BlobImage';
 
@@ -54,6 +58,12 @@ interface VideoViewportRect {
   height: number;
 }
 
+interface RearLensOption {
+  deviceId: string;
+  label: string;
+  shortTag: string;
+}
+
 const MODE_OPTIONS: Array<{
   id: CameraCaptureMode;
   label: string;
@@ -65,16 +75,53 @@ const MODE_OPTIONS: Array<{
   { id: 'cccd', label: 'Ghép 2 mặt CCCD', shortLabel: 'CCCD 2 mặt', icon: CreditCard },
 ];
 
+const SPECIALIZED_LENS_RX = /ultra|0\.5x?|wide[\s-]*angle|tele|macro|depth|tof|zoom/i;
+const FRONT_CAMERA_RX = /front|user|selfie|trước|facetime/i;
+const PREFERRED_MAIN_RX = /camera\s*0|back\s*camera|main|standard|rear|environment/i;
+
+function classifyRearLenses(devices: MediaDeviceInfo[]): RearLensOption[] {
+  const videoInputs = devices.filter(
+    (d) => d.kind === 'videoinput' && Boolean(d.deviceId)
+  );
+  const rear = videoInputs.filter((d) => !FRONT_CAMERA_RX.test(d.label || ''));
+  const candidates = rear.length > 0 ? rear : videoInputs;
+
+  // Sort so standard primary rear lens comes first, specialized ultra/tele/macro lenses later
+  const scored = candidates.map((d, idx) => {
+    const label = d.label || `Camera ${idx + 1}`;
+    let priority = 50;
+    if (SPECIALIZED_LENS_RX.test(label)) priority -= 30;
+    if (PREFERRED_MAIN_RX.test(label)) priority += 20;
+    const shortTag = /ultra|0\.5/i.test(label)
+      ? '0.5×'
+      : /tele|2x|3x/i.test(label)
+        ? 'Tele'
+        : /macro/i.test(label)
+          ? 'Macro'
+          : `1×`;
+    return { deviceId: d.deviceId, label, shortTag, priority };
+  });
+
+  scored.sort((a, b) => b.priority - a.priority);
+  return scored.map((s, idx) => ({
+    deviceId: s.deviceId,
+    label: s.label,
+    shortTag: scored.length > 1 ? `${s.shortTag}${idx > 0 && s.shortTag === '1×' ? ` #${idx + 1}` : ''}` : s.shortTag,
+  }));
+}
+
 export const CameraScanner: React.FC<CameraScannerProps> = ({
   useOnnx,
   initialMode = 'batch',
   onComplete,
   onClose,
 }) => {
+  const deviceProfile = getDeviceProfile();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const fileFallbackRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
 
   const smootherRef = useRef(
     new QuadEmaSmoother({
@@ -97,6 +144,10 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
   const [captureMode, setCaptureMode] = useState<CameraCaptureMode>(initialMode);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [rearLenses, setRearLenses] = useState<RearLensOption[]>([]);
+  const [activeLensIndex, setActiveLensIndex] = useState(0);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraRes, setCameraRes] = useState<{ w: number; h: number } | null>(null);
@@ -107,24 +158,28 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   const [autoCapture, setAutoCapture] = useState(true);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [liveFps, setLiveFps] = useState<number>(0);
+  const [focusReticle, setFocusReticle] = useState<{ x: number; y: number; key: number } | null>(null);
 
   const [smoothedQuad, setSmoothedQuad] = useState<QuadPoints | null>(null);
   const [liveAnalysis, setLiveAnalysis] = useState<LiveFrameAnalysis | null>(null);
   const [autoSnapshot, setAutoSnapshot] = useState<AutoCaptureSnapshot | null>(null);
 
-  // Batch queue & CCCD front-side staging
   const [captured, setCaptured] = useState<CapturedCameraItem[]>([]);
   const [cccdFront, setCccdFront] = useState<{ blob: Blob; corners?: QuadPoints } | null>(null);
   const [composingCccd, setComposingCccd] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
-  // Refs synced with latest state so the live frame loop never holds stale closures
   const modeRef = useRef<CameraCaptureMode>(captureMode);
   const autoCaptureRef = useRef(autoCapture);
   const useOnnxRef = useRef(useOnnx);
   const cccdFrontRef = useRef(cccdFront);
   const composingRef = useRef(composingCccd);
   const captureBusyRef = useRef(false);
+  const isDetectingRef = useRef(false);
+  const lastDetectMsRef = useRef(0);
+  const isPageVisibleRef = useRef(
+    typeof document !== 'undefined' ? !document.hidden : true
+  );
 
   modeRef.current = captureMode;
   autoCaptureRef.current = autoCapture;
@@ -142,7 +197,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     return () => window.clearTimeout(id);
   }, [statusToast]);
 
-  // Compute exact rendered video rectangle inside container (object-contain 1:1 mapping)
   const updateVideoViewportRect = useCallback(() => {
     const container = containerRef.current;
     const video = videoRef.current;
@@ -189,6 +243,10 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       }
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    isDetectingRef.current = false;
     setCameraReady(false);
     setCameraRes(null);
     setTorchOn(false);
@@ -196,114 +254,254 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   }, []);
 
   /**
-   * Opens rear camera (facingMode: "environment") at the highest resolution supported
-   * by the device (requesting up to 4K ideal, then upgrading via track.getCapabilities()).
+   * Opens rear primary lens (avoiding ultra-wide/tele/macro when standard rear lens exists)
+   * at optimal high resolution, with safe Safari iOS & Android fallback constraints.
    */
-  const startCamera = useCallback(async () => {
-    stopStream();
-    setCameraError(null);
-    smootherRef.current.reset();
-    autoCapRef.current.reset();
-    setSmoothedQuad(null);
-    setAutoSnapshot(null);
+  const startCamera = useCallback(
+    async (explicitDeviceId?: string | null) => {
+      stopStream();
+      setCameraError(null);
+      smootherRef.current.reset();
+      autoCapRef.current.reset();
+      setSmoothedQuad(null);
+      setAutoSnapshot(null);
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraError(
-        'Trình duyệt không hỗ trợ Camera trực tiếp (hoặc chưa mở qua HTTPS). Bạn vẫn có thể chụp ảnh bằng Camera hệ thống bên dưới.'
-      );
-      return;
-    }
-
-    const attempts: MediaStreamConstraints[] = [
-      {
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 4096 },
-          height: { ideal: 2160 },
-          frameRate: { ideal: 30 },
-        },
-        audio: false,
-      },
-      {
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      },
-      {
-        video: { facingMode: { ideal: facingMode } },
-        audio: false,
-      },
-    ];
-
-    let stream: MediaStream | null = null;
-    let lastErr: unknown = null;
-    for (const constraints of attempts) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-        break;
-      } catch (err) {
-        lastErr = err;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError(
+          'Trình duyệt không hỗ trợ Camera trực tiếp (hoặc chưa mở qua HTTPS). Bạn có thể dùng nút "Camera HDR" bên dưới để chụp siêu nét bằng camera gốc.'
+        );
+        return;
       }
-    }
 
-    if (!stream) {
-      const msg =
-        lastErr instanceof Error
-          ? lastErr.message
-          : 'Không thể truy cập Camera. Vui lòng cấp quyền Camera hoặc dùng nút Thư viện.';
-      setCameraError(msg);
-      return;
-    }
-
-    streamRef.current = stream;
-    const track = stream.getVideoTracks()[0];
-
-    if (track && typeof track.getCapabilities === 'function') {
-      try {
-        const caps = track.getCapabilities() as MediaTrackCapabilities & {
-          torch?: boolean;
-          focusMode?: string[];
-          width?: { max?: number };
-          height?: { max?: number };
-        };
-        setTorchSupported(Boolean(caps.torch));
-
-        // Upgrade to true max device resolution (capped at 4096px for iOS RAM safety)
-        const settings = track.getSettings();
-        const maxW = caps.width?.max ? Math.min(4096, caps.width.max) : undefined;
-        const maxH = caps.height?.max ? Math.min(4096, caps.height.max) : undefined;
-        const upgrade: MediaTrackConstraints & { advanced?: MediaTrackConstraintSet[] } = {};
-        if (maxW && maxH && ((settings.width ?? 0) < maxW || (settings.height ?? 0) < maxH)) {
-          upgrade.width = { ideal: maxW };
-          upgrade.height = { ideal: maxH };
+      // Check pre-enumerated devices for primary rear lens when facingMode === 'environment'
+      let preferredDeviceId = explicitDeviceId ?? selectedDeviceId;
+      if (!preferredDeviceId && facingMode === 'environment' && navigator.mediaDevices.enumerateDevices) {
+        try {
+          const preDevices = await navigator.mediaDevices.enumerateDevices();
+          const lenses = classifyRearLenses(preDevices);
+          if (lenses.length > 0 && lenses.some((l) => l.label && !l.label.startsWith('Camera '))) {
+            setRearLenses(lenses);
+            preferredDeviceId = lenses[0].deviceId;
+          }
+        } catch {
+          // enumerateDevices labels may be empty until permission is granted
         }
-        if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
-          upgrade.advanced = [{ focusMode: 'continuous' } as MediaTrackConstraintSet];
-        }
-        if (upgrade.width || upgrade.advanced) {
-          await track.applyConstraints(upgrade).catch(() => undefined);
-        }
-      } catch {
-        // Ignore browser-specific capability quirks
       }
-    }
 
-    const video = videoRef.current;
-    if (video) {
-      video.srcObject = stream;
-      await video.play();
-      updateVideoViewportRect();
-      setCameraReady(true);
-    }
-  }, [facingMode, stopStream, updateVideoViewportRect]);
+      const maxIdealW = deviceProfile.isMobile ? 2560 : 4096;
+      const maxIdealH = deviceProfile.isMobile ? 1920 : 2160;
+      const baseConstraint: MediaTrackConstraints = preferredDeviceId
+        ? { deviceId: { exact: preferredDeviceId } }
+        : { facingMode: { ideal: facingMode } };
+
+      const attempts: MediaStreamConstraints[] = [
+        {
+          video: {
+            ...baseConstraint,
+            width: { ideal: maxIdealW },
+            height: { ideal: maxIdealH },
+            frameRate: { ideal: deviceProfile.isMobile ? 24 : 30 },
+          },
+          audio: false,
+        },
+        {
+          video: {
+            ...baseConstraint,
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        },
+        {
+          video: { facingMode: { ideal: facingMode } },
+          audio: false,
+        },
+      ];
+
+      let stream: MediaStream | null = null;
+      let lastErr: unknown = null;
+      for (const constraints of attempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!stream) {
+        const msg =
+          lastErr instanceof Error
+            ? lastErr.message
+            : 'Không thể truy cập Camera. Vui lòng cấp quyền Camera hoặc dùng nút "Camera HDR".';
+        setCameraError(msg);
+        return;
+      }
+
+      streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+
+      // Post-permission lens enumeration so user can switch between rear lenses if > 1 exist
+      if (facingMode === 'environment' && navigator.mediaDevices.enumerateDevices) {
+        navigator.mediaDevices
+          .enumerateDevices()
+          .then((all) => {
+            const lenses = classifyRearLenses(all);
+            setRearLenses(lenses);
+            const activeId = track?.getSettings().deviceId;
+            if (activeId) {
+              const foundIdx = lenses.findIndex((l) => l.deviceId === activeId);
+              if (foundIdx >= 0) setActiveLensIndex(foundIdx);
+            }
+          })
+          .catch(() => undefined);
+      } else {
+        setRearLenses([]);
+      }
+
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() as MediaTrackCapabilities & {
+            torch?: boolean;
+            focusMode?: string[];
+            width?: { max?: number };
+            height?: { max?: number };
+          };
+          setTorchSupported(Boolean(caps.torch));
+
+          const settings = track.getSettings();
+          const capCeiling = deviceProfile.isMobile ? 2560 : 4096;
+          const maxW = caps.width?.max ? Math.min(capCeiling, caps.width.max) : undefined;
+          const maxH = caps.height?.max ? Math.min(capCeiling, caps.height.max) : undefined;
+          const upgrade: MediaTrackConstraints & { advanced?: MediaTrackConstraintSet[] } = {};
+          if (maxW && maxH && ((settings.width ?? 0) < maxW || (settings.height ?? 0) < maxH)) {
+            upgrade.width = { ideal: maxW };
+            upgrade.height = { ideal: maxH };
+          }
+          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+            upgrade.advanced = [{ focusMode: 'continuous' } as MediaTrackConstraintSet];
+          }
+          if (upgrade.width || upgrade.advanced) {
+            await track.applyConstraints(upgrade).catch(() => undefined);
+          }
+        } catch {
+          // Ignore browser-specific capability quirks
+        }
+      }
+
+      const video = videoRef.current;
+      if (video) {
+        video.srcObject = stream;
+        await video.play();
+        updateVideoViewportRect();
+        setCameraReady(true);
+      }
+    },
+    [deviceProfile.isMobile, facingMode, selectedDeviceId, stopStream, updateVideoViewportRect]
+  );
 
   useEffect(() => {
     void startCamera();
     return () => stopStream();
   }, [startCamera, stopStream]);
+
+  // Thermal & Battery Protection: pause AI and release camera tracks on background / screen-off
+  useEffect(() => {
+    const handleVisibility = () => {
+      const visible = !document.hidden;
+      isPageVisibleRef.current = visible;
+      if (!visible) {
+        stopStream();
+      } else {
+        void startCamera();
+      }
+    };
+    const handlePageHide = () => {
+      isPageVisibleRef.current = false;
+      stopStream();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [startCamera, stopStream]);
+
+  const handleCycleRearLens = () => {
+    if (rearLenses.length < 2) return;
+    const nextIdx = (activeLensIndex + 1) % rearLenses.length;
+    setActiveLensIndex(nextIdx);
+    const nextLens = rearLenses[nextIdx];
+    setSelectedDeviceId(nextLens.deviceId);
+    flashToast(`Đã chuyển ống kính: ${nextLens.shortTag}`);
+  };
+
+  // Tap-to-Focus & exposure metering with animated reticle ring
+  const handleTapToFocus = async (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!cameraReady || !videoRect) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+
+    // Ignore taps outside actual video area
+    if (
+      localX < videoRect.left ||
+      localX > videoRect.left + videoRect.width ||
+      localY < videoRect.top ||
+      localY > videoRect.top + videoRect.height
+    ) {
+      return;
+    }
+
+    const normX = Math.max(0, Math.min(1, (localX - videoRect.left) / videoRect.width));
+    const normY = Math.max(0, Math.min(1, (localY - videoRect.top) / videoRect.height));
+
+    setFocusReticle({ x: localX, y: localY, key: Date.now() });
+    triggerHaptic(8);
+    window.setTimeout(() => {
+      setFocusReticle((prev) => (prev && Date.now() - prev.key >= 950 ? null : prev));
+    }, 1050);
+
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    try {
+      const caps = track.getCapabilities() as MediaTrackCapabilities & {
+        focusMode?: string[];
+        pointsOfInterest?: boolean;
+      };
+      const adv: Record<string, unknown> = {};
+      if (caps.pointsOfInterest) {
+        adv.pointsOfInterest = [{ x: normX, y: normY }];
+      }
+      if (Array.isArray(caps.focusMode)) {
+        if (caps.focusMode.includes('single-shot')) {
+          adv.focusMode = 'single-shot';
+        } else if (caps.focusMode.includes('continuous')) {
+          adv.focusMode = 'continuous';
+        }
+      }
+      if (Object.keys(adv).length > 0) {
+        await track.applyConstraints({
+          advanced: [adv as MediaTrackConstraintSet],
+        });
+        // Smoothly re-enable continuous autofocus after lock settles
+        if (adv.focusMode === 'single-shot' && caps.focusMode?.includes('continuous')) {
+          window.setTimeout(() => {
+            track
+              .applyConstraints({
+                advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+              })
+              .catch(() => undefined);
+          }, 2400);
+        }
+      }
+    } catch {
+      // Tap focus constraints unsupported on this specific device/browser
+    }
+  };
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -319,25 +517,26 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     }
   };
 
-  // Capture a high-resolution frame from the active video stream as a JPEG Blob
+  // Capture a high-resolution frame from the active video stream as a JPEG Blob (0.94)
   const grabFullResFrameBlob = useCallback(async (): Promise<Blob | null> => {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) return null;
 
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return null;
+    try {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return null;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
-    );
-    // Immediately release backing buffer for Safari iOS RAM safety
-    canvas.width = 0;
-    canvas.height = 0;
-    return blob;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      return await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
+      );
+    } finally {
+      // Immediately release backing buffer for Safari iOS RAM safety
+      releaseCanvas(canvas);
+    }
   }, []);
 
   const handleCapture = useCallback(
@@ -346,6 +545,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       captureBusyRef.current = true;
 
       try {
+        triggerHaptic(12);
         setShutterFlash(true);
         window.setTimeout(() => setShutterFlash(false), 150);
 
@@ -359,7 +559,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
         const mode = modeRef.current;
 
-        // MODE 1: Single shot -> return immediately to editor/grid
         if (mode === 'single') {
           const singleItem: CapturedCameraItem = {
             id: `cap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -370,7 +569,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           return;
         }
 
-        // MODE 2: Batch continuous capture -> push to queue without exiting camera
         if (mode === 'batch') {
           const batchItem: CapturedCameraItem = {
             id: `cap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -389,7 +587,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           return;
         }
 
-        // MODE 3: 2-Side CCCD Merge -> Front -> Back -> OpenCV A4 Composition
         if (mode === 'cccd') {
           const existingFront = cccdFrontRef.current;
           if (!existingFront) {
@@ -436,36 +633,32 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     [cameraReady, grabFullResFrameBlob, onComplete, flashToast]
   );
 
-  // High-FPS self-scheduling live inference pipeline (15–30 FPS on 256x256 ONNX / fast OpenCV)
+  // Decoupled 60fps rAF UI loop + Thermally-Throttled AI Detection (8–10 FPS on Mobile, zero frame backlog!)
   useEffect(() => {
     if (!cameraReady) return;
     let cancelled = false;
     let rafId = 0;
     let frameTimes: number[] = [];
+    const minIntervalMs = deviceProfile.liveDetectIntervalMs;
 
-    const tick = async () => {
-      if (cancelled) return;
-      const video = videoRef.current;
-      if (
-        !video ||
-        video.readyState < 2 ||
-        video.videoWidth === 0 ||
-        captureBusyRef.current ||
-        composingRef.current
-      ) {
-        rafId = window.requestAnimationFrame(() => void tick());
-        return;
-      }
-
+    const triggerDetectionFrame = async (video: HTMLVideoElement, startNow: number) => {
+      isDetectingRef.current = true;
+      lastDetectMsRef.current = startNow;
+      let bitmap: ImageBitmap | null = null;
       try {
-        const bitmap = await createImageBitmap(video);
-        const analysis = await visionClient.detectLiveFrame(bitmap, useOnnxRef.current, {
-          sharpnessThreshold: DEFAULT_AUTO_CAPTURE_CONFIG.minSharpness,
-          minAreaFraction: modeRef.current === 'cccd' ? 0.025 : 0.04,
-        });
-        if (cancelled) return;
+        bitmap = await createImageBitmap(video);
+        const transferredBitmap = bitmap;
+        bitmap = null; // Ownership transferred to Worker (worker closes it in finally)
+        const analysis = await visionClient.detectLiveFrame(
+          transferredBitmap,
+          useOnnxRef.current,
+          {
+            sharpnessThreshold: DEFAULT_AUTO_CAPTURE_CONFIG.minSharpness,
+            minAreaFraction: modeRef.current === 'cccd' ? 0.025 : 0.04,
+          }
+        );
+        if (cancelled || !isPageVisibleRef.current) return;
 
-        // Track live detection FPS over rolling 1s window
         const now = performance.now();
         frameTimes.push(now);
         frameTimes = frameTimes.filter((t) => now - t <= 1000);
@@ -497,21 +690,40 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         }
       } catch {
         // Skip single transient frame error
-      }
-
-      if (!cancelled) {
-        rafId = window.requestAnimationFrame(() => void tick());
+      } finally {
+        if (bitmap) bitmap.close();
+        isDetectingRef.current = false;
       }
     };
 
-    rafId = window.requestAnimationFrame(() => void tick());
+    const tick = () => {
+      if (cancelled) return;
+      const video = videoRef.current;
+      const now = performance.now();
+
+      if (
+        isPageVisibleRef.current &&
+        !isDetectingRef.current &&
+        now - lastDetectMsRef.current >= minIntervalMs &&
+        video &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        !captureBusyRef.current &&
+        !composingRef.current
+      ) {
+        void triggerDetectionFrame(video, now);
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
     return () => {
       cancelled = true;
       window.cancelAnimationFrame(rafId);
     };
-  }, [cameraReady, handleCapture]);
+  }, [cameraReady, deviceProfile.liveDetectIntervalMs, handleCapture]);
 
-  // Reset stability & CCCD partial state cleanly when user switches capture mode
   const handleSelectMode = (nextMode: CameraCaptureMode) => {
     setCaptureMode(nextMode);
     if (nextMode !== 'cccd') {
@@ -521,7 +733,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     setAutoSnapshot(null);
   };
 
-  // Keyboard shortcuts: Space to shoot, Escape to close
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && cameraReady) {
@@ -535,20 +746,27 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [cameraReady, handleCapture, onClose]);
 
-  const handleNativeCaptureFiles = (files: FileList | null) => {
+  const handleExternalCaptureFiles = (files: FileList | null, fromNativeHdr = false) => {
     if (!files || files.length === 0) return;
+    triggerHaptic(10);
     const additions: CapturedCameraItem[] = Array.from(files).map((file) => ({
       id: `cap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       blob: file,
+      label: fromNativeHdr ? '12MP HDR' : undefined,
     }));
-    if (captureMode === 'single' && additions.length === 1) {
+    // Native 12MP HDR single photo goes straight into Flatbed Auto-Rectify v4 in 1 tap!
+    if ((fromNativeHdr || captureMode === 'single') && additions.length === 1 && captured.length === 0) {
       onComplete(additions);
       return;
     }
     setCaptured((prev) => [...prev, ...additions]);
+    flashToast(
+      fromNativeHdr
+        ? `Đã nhận ảnh Camera gốc siêu nét HDR (${additions.length})`
+        : `Đã thêm ${additions.length} ảnh từ thư viện`
+    );
   };
 
-  // Visual styling of live 4-corner polygon according to stability & sharpness state
   const phase = autoSnapshot?.phase ?? 'idle';
   const strokeColor =
     phase === 'locking' || phase === 'triggered'
@@ -587,7 +805,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             : 'Tìm tài liệu';
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none">
+    <div className="fixed inset-0 z-50 flex h-[100dvh] flex-col bg-black text-white select-none">
       {/* Top Camera HUD */}
       <div className="pt-safe z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/50 to-transparent px-3.5 py-2.5">
         <button
@@ -635,8 +853,20 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           )}
         </div>
 
-        {/* Right Controls: Auto-Capture, Torch, Switch Camera */}
+        {/* Right Controls: Lens Switcher, Auto-Capture, Torch, Switch Facing */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {facingMode === 'environment' && rearLenses.length > 1 && (
+            <button
+              type="button"
+              onClick={handleCycleRearLens}
+              className="inline-flex h-9 items-center gap-1 rounded-full bg-white/15 px-2.5 text-[11px] font-semibold text-white backdrop-blur-md hover:bg-white/25 tabular-nums"
+              title="Chuyển ống kính sau (chọn ống kính 1× chính để nét nhất)"
+            >
+              <Aperture className="h-3.5 w-3.5 text-indigo-300" />
+              <span>{rearLenses[activeLensIndex]?.shortTag ?? '1×'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -676,9 +906,10 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
 
           <button
             type="button"
-            onClick={() =>
-              setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))
-            }
+            onClick={() => {
+              setSelectedDeviceId(null);
+              setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
+            }}
             className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 backdrop-blur-md hover:bg-white/20"
             aria-label="Đổi camera trước/sau"
           >
@@ -687,10 +918,11 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         </div>
       </div>
 
-      {/* Fullscreen Viewfinder Stage */}
+      {/* Fullscreen Viewfinder Stage (supports Tap-to-Focus) */}
       <div
         ref={containerRef}
-        className="relative flex-1 overflow-hidden bg-slate-950 flex items-center justify-center"
+        onPointerDown={(e) => void handleTapToFocus(e)}
+        className="relative flex-1 overflow-hidden bg-slate-950 flex items-center justify-center touch-none"
       >
         {cameraError ? (
           <div className="mx-auto max-w-sm px-6 text-center space-y-4">
@@ -704,16 +936,24 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             <div className="flex flex-col gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => fileFallbackRef.current?.click()}
+                onClick={() => nativeCameraInputRef.current?.click()}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white hover:bg-indigo-500"
               >
+                <Smartphone className="h-4 w-4" />
+                Camera hệ thống (Siêu nét HDR)
+              </button>
+              <button
+                type="button"
+                onClick={() => galleryInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-700"
+              >
                 <ImagePlus className="h-4 w-4" />
-                Mở Camera hệ thống / Chọn ảnh
+                Chọn từ thư viện ảnh
               </button>
               <button
                 type="button"
                 onClick={() => void startCamera()}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-700"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
               >
                 Thử kết nối lại Camera
               </button>
@@ -729,6 +969,18 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               onLoadedMetadata={updateVideoViewportRect}
               className="h-full w-full object-contain"
             />
+
+            {/* Tap-to-Focus Animated Reticle */}
+            {focusReticle && (
+              <div
+                key={focusReticle.key}
+                style={{ left: focusReticle.x, top: focusReticle.y }}
+                className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+              >
+                <div className="h-16 w-16 rounded-2xl border-2 border-amber-300 shadow-[0_0_12px_rgba(252,211,77,0.6)] animate-ping opacity-70" />
+                <div className="absolute inset-1.5 rounded-xl border-2 border-white/95" />
+              </div>
+            )}
 
             {/* Exact 1:1 Projected Real-Time EMA Polygon Overlay */}
             {videoRect && polygonStr && (
@@ -765,7 +1017,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               </svg>
             )}
 
-            {/* Center Circular Auto-Capture Lock-On Progress Ring directly on the scanned quad */}
+            {/* Center Circular Auto-Capture Lock-On Progress Ring */}
             {videoRect &&
               polygonCenter &&
               autoCapture &&
@@ -831,7 +1083,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               </div>
             )}
 
-            {/* Live Status Pill (Auto-capture 5-frame progress / blur warning / toast) */}
+            {/* Live Status Pill */}
             <div className="pointer-events-none absolute bottom-3 inset-x-4 z-20 flex flex-col items-center gap-2">
               {statusToast && (
                 <div className="rounded-full bg-indigo-600/95 px-4 py-1.5 text-xs font-semibold text-white shadow-xl backdrop-blur-md">
@@ -870,7 +1122,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               )}
             </div>
 
-            {/* CCCD Composition Spinner Overlay */}
             {composingCccd && (
               <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/70 backdrop-blur-xs">
                 <div className="flex items-center gap-3 rounded-2xl bg-slate-900 px-5 py-3.5 text-sm font-semibold text-white ring-1 ring-slate-700">
@@ -880,7 +1131,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               </div>
             )}
 
-            {/* Shutter Flash */}
             {shutterFlash && (
               <div className="pointer-events-none absolute inset-0 z-30 bg-white/65 transition-opacity" />
             )}
@@ -888,9 +1138,8 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         )}
       </div>
 
-      {/* Bottom Mode Switcher, Batch / CCCD Tray & Shutter Controls */}
+      {/* Bottom Mode Switcher, Batch Tray & Shutter Controls (with Native 12MP HDR Camera) */}
       <div className="pb-safe z-20 bg-zinc-950/95 border-t border-white/10 px-4 pt-2.5 pb-4 space-y-3">
-        {/* Staged CCCD Front Preview (when waiting for Back side) */}
         {captureMode === 'cccd' && cccdFront && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-cyan-500/35 bg-cyan-950/35 px-3 py-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -924,7 +1173,6 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           </div>
         )}
 
-        {/* Batch Queue Thumbnail Strip */}
         {captured.length > 0 && (
           <div className="flex items-center gap-2.5 overflow-x-auto pb-0.5">
             {captured.map((item, idx) => (
@@ -955,7 +1203,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           </div>
         )}
 
-        {/* Capture Mode Selector: Single / Batch / 2-Side CCCD */}
+        {/* Capture Mode Selector */}
         <div className="mx-auto flex max-w-md items-center gap-1 rounded-2xl bg-zinc-900 p-1 ring-1 ring-white/10">
           {MODE_OPTIONS.map((opt) => {
             const Icon = opt.icon;
@@ -978,23 +1226,36 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           })}
         </div>
 
-        {/* Shutter Bar */}
-        <div className="flex items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={() => fileFallbackRef.current?.click()}
-            className="flex flex-col items-center gap-1 rounded-xl px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10"
-          >
-            <ImagePlus className="h-5 w-5" />
-            <span>Thư viện</span>
-          </button>
+        {/* Shutter Bar with Dedicated Native 12MP HDR Camera Fallback */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => galleryInputRef.current?.click()}
+              className="flex flex-col items-center gap-0.5 rounded-xl px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-white/10"
+              title="Chọn ảnh từ thư viện"
+            >
+              <ImagePlus className="h-5 w-5" />
+              <span>Thư viện</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => nativeCameraInputRef.current?.click()}
+              className="flex flex-col items-center gap-0.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition"
+              title="Chụp thẳng bằng Camera gốc 12MP HDR của máy (chống rung quang học + lấy nét laser) rồi tự cân phẳng v4"
+            >
+              <Smartphone className="h-5 w-5 text-indigo-300" />
+              <span>HDR 12MP</span>
+            </button>
+          </div>
 
           {/* Main Shutter Button */}
           <button
             type="button"
             disabled={!cameraReady || composingCccd}
             onClick={() => void handleCapture('manual')}
-            className="relative flex h-16 w-16 items-center justify-center rounded-full border-4 border-white/95 bg-white/15 active:scale-95 transition disabled:opacity-40"
+            className="relative flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-4 border-white/95 bg-white/15 active:scale-95 transition disabled:opacity-40"
             aria-label={
               captureMode === 'cccd'
                 ? cccdFront
@@ -1015,22 +1276,35 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             type="button"
             disabled={captured.length === 0 || composingCccd}
             onClick={() => onComplete(captured)}
-            className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800"
+            className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums"
           >
             <Check className="h-4 w-4" />
             <span>Xong ({captured.length})</span>
           </button>
         </div>
 
+        {/* Gallery File Picker (no capture attribute so user can pick existing photos) */}
         <input
-          ref={fileFallbackRef}
+          ref={galleryInputRef}
           type="file"
           accept="image/*"
-          capture="environment"
           multiple={captureMode !== 'single'}
           className="hidden"
           onChange={(e) => {
-            handleNativeCaptureFiles(e.target.files);
+            handleExternalCaptureFiles(e.target.files, false);
+            e.target.value = '';
+          }}
+        />
+
+        {/* Native 12MP HDR Camera Input (capture="environment") */}
+        <input
+          ref={nativeCameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={(e) => {
+            handleExternalCaptureFiles(e.target.files, true);
             e.target.value = '';
           }}
         />

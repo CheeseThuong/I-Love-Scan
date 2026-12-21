@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { SignatureAsset } from '../types/scanner';
 import { createId } from '../db/scannerDb';
+import { releaseCanvas } from '../utils/canvasMemory';
 
 type CreatorTab = 'draw' | 'type' | 'upload';
 
@@ -85,8 +86,7 @@ async function exportTightPngBlob(
   const blob = await new Promise<Blob | null>((resolve) =>
     outCanvas.toBlob((b) => resolve(b), 'image/png')
   );
-  outCanvas.width = 0;
-  outCanvas.height = 0;
+  releaseCanvas(outCanvas);
   if (!blob) return null;
   return { blob, width: sw, height: sh };
 }
@@ -467,7 +467,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                   onPointerMove={handleDrawMove}
                   onPointerUp={handleDrawUp}
                   onPointerCancel={handleDrawUp}
-                  className="block h-52 w-full touch-none cursor-crosshair"
+                  className="block h-52 w-full touch-none select-none cursor-crosshair"
                 />
                 {!hasDrawing && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-zinc-400">

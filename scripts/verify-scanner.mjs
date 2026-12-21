@@ -44,6 +44,8 @@ import { executeSinglePassGeometry } from '../src/workers/vision/singlePassWarp.
 import { flattenIlluminationChannel } from '../src/workers/vision/illumination.ts';
 import { QuadEmaSmoother } from '../src/utils/quadSmoother.ts';
 import { AutoCaptureController } from '../src/utils/autoCapture.ts';
+import { computeDeviceProfile } from '../src/core/deviceProfile.ts';
+import { TaskQueue } from '../src/utils/serialQueue.ts';
 import { THUMBNAIL_LONG_EDGE, maxCornerDelta } from '../src/utils/geometry.ts';
 
 const root = process.cwd();
@@ -1653,6 +1655,161 @@ async function verifyFlatbedVisionEngineV4AndBenchmark(cv) {
   assert.equal(MatScope.liveCount, 0, `OpenCV cv.Mat leak in Flatbed Engine v4! liveCount=${MatScope.liveCount}`);
 }
 
+async function verifyMobilePerformanceAndNativeUxEngine() {
+  console.log('\n[17/17] Verifying Mobile Performance & Native-Like Web UX Engine (Device Tiering, Serial Queue, Code Splitting & Anti-OOM)...');
+
+  // 1. Device Tiering Verification (Desktop / Mobile High iOS / Mobile Constrained Android <= 4GB)
+  const desktop = computeDeviceProfile({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    platform: 'Win32',
+    maxTouchPoints: 0,
+    coarsePointer: false,
+    deviceMemoryGb: 16,
+    hardwareConcurrency: 8,
+  });
+  assert.equal(desktop.tier, 'desktop');
+  assert.equal(desktop.maxOutputSide, 2800);
+  assert.equal(desktop.wasmThreads, 4);
+  assert.equal(desktop.batchConcurrency, 2);
+  assert.equal(desktop.workerIdleTerminateMs, 0);
+
+  const iosFlagship = computeDeviceProfile({
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    platform: 'iPhone',
+    maxTouchPoints: 5,
+    coarsePointer: true,
+    deviceMemoryGb: undefined,
+    hardwareConcurrency: 6,
+  });
+  assert.equal(iosFlagship.tier, 'mobile_high');
+  assert.equal(iosFlagship.isIOS, true);
+  assert.equal(iosFlagship.maxOutputSide, 2200);
+  assert.ok(iosFlagship.wasmThreads >= 1 && iosFlagship.wasmThreads <= 2);
+  assert.equal(iosFlagship.batchConcurrency, 1);
+  assert.equal(iosFlagship.workerIdleTerminateMs, 20_000);
+  assert.ok(iosFlagship.liveDetectIntervalMs >= 100 && iosFlagship.liveDetectIntervalMs <= 125);
+
+  const androidLowRam = computeDeviceProfile({
+    userAgent: 'Mozilla/5.0 (Linux; Android 13; SM-A145F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+    platform: 'Linux armv8l',
+    maxTouchPoints: 5,
+    coarsePointer: true,
+    deviceMemoryGb: 4,
+    hardwareConcurrency: 4,
+  });
+  assert.equal(androidLowRam.tier, 'mobile_constrained');
+  assert.equal(androidLowRam.maxOutputSide, 1800);
+  assert.equal(androidLowRam.wasmThreads, 1);
+  assert.equal(androidLowRam.batchConcurrency, 1);
+  assert.equal(androidLowRam.workerIdleTerminateMs, 20_000);
+
+  // 2. Strict Serial Queue (Mobile concurrency = 1) Verification
+  const mobileQueue = new TaskQueue(androidLowRam.batchConcurrency);
+  let activeJobs = 0;
+  let peakJobs = 0;
+  const order = [];
+  const results = await Promise.all(
+    [1, 2, 3, 4, 5, 6].map((id) =>
+      mobileQueue.enqueue(async () => {
+        activeJobs++;
+        if (activeJobs > peakJobs) peakJobs = activeJobs;
+        await new Promise((r) => setTimeout(r, 12));
+        order.push(id);
+        activeJobs--;
+        return id * 10;
+      })
+    )
+  );
+  assert.equal(peakJobs, 1, `Mobile serial queue exceeded 1 concurrent job: peak=${peakJobs}`);
+  assert.equal(mobileQueue.maxConcurrentObserved, 1);
+  assert.deepEqual(order, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(results, [10, 20, 30, 40, 50, 60]);
+
+  // 3. Built Bundle Code Splitting & Cold-Start Lightweight Entry Audit
+  const assetsDir = path.join(root, 'dist/assets');
+  const assetFiles = fs.readdirSync(assetsDir);
+  const jsFiles = assetFiles.filter((f) => f.endsWith('.js'));
+  const hasChunk = (prefix) => jsFiles.some((f) => f.startsWith(`${prefix}-`));
+  for (const lazyChunk of [
+    'CameraScanner',
+    'ExportStudio',
+    'OcrSplitView',
+    'CropEnhanceEditor',
+    'PageAnnotateStudio',
+    'StorageManagerModal',
+  ]) {
+    assert.ok(hasChunk(lazyChunk), `Missing split lazy chunk for ${lazyChunk} in dist/assets`);
+  }
+
+  const entryChunk = jsFiles.find((f) => f.startsWith('index-'));
+  assert.ok(entryChunk, 'Missing main index entry chunk in dist/assets');
+  const entrySizeKb = fs.statSync(path.join(assetsDir, entryChunk)).size / 1024;
+  assert.ok(
+    entrySizeKb < 120,
+    `Main entry chunk ${entryChunk} is too heavy for 4G cold start: ${entrySizeKb.toFixed(1)} kB`
+  );
+
+  // Verify heavy libraries are lazy-loaded inside workers, never statically imported at startup
+  const ocrWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/ocr.worker.ts'), 'utf8');
+  const expWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/export.worker.ts'), 'utf8');
+  const onnxDetSrc = fs.readFileSync(path.join(root, 'src/workers/vision/OnnxDocDetector.ts'), 'utf8');
+  assert.ok(ocrWorkerSrc.includes("import('tesseract.js')"), 'ocr.worker.ts must lazy-import tesseract.js');
+  assert.ok(expWorkerSrc.includes("import('@cantoo/pdf-lib')"), 'export.worker.ts must lazy-import @cantoo/pdf-lib');
+  assert.ok(expWorkerSrc.includes("import('docx')"), 'export.worker.ts must lazy-import docx');
+  assert.ok(expWorkerSrc.includes("import('jszip')"), 'export.worker.ts must lazy-import jszip');
+  assert.ok(onnxDetSrc.includes("import('onnxruntime-web/wasm')"), 'OnnxDocDetector.ts must lazy-import onnxruntime-web/wasm');
+
+  // 4. Mobile Memory Guardrails, Camera HDR Fallback, Native Touch UX & Diagnostics Audit
+  const ocrClientSrc = fs.readFileSync(path.join(root, 'src/services/workers/ocrClient.ts'), 'utf8');
+  const expClientSrc = fs.readFileSync(path.join(root, 'src/services/workers/exportClient.ts'), 'utf8');
+  const camSrc = fs.readFileSync(path.join(root, 'src/components/CameraScanner.tsx'), 'utf8');
+  const cropSrc = fs.readFileSync(path.join(root, 'src/components/CropEnhanceEditor.tsx'), 'utf8');
+  const exportUiSrc = fs.readFileSync(path.join(root, 'src/components/ExportStudio.tsx'), 'utf8');
+  const storageModalSrc = fs.readFileSync(path.join(root, 'src/components/StorageManagerModal.tsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+
+  assert.ok(ocrClientSrc.includes('scheduleIdleTermination') && ocrClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in ocrClient');
+  assert.ok(expClientSrc.includes('scheduleIdleTermination') && expClientSrc.includes('terminate()'), 'Missing 20s mobile idle worker termination in exportClient');
+  assert.ok(
+    camSrc.includes('playsInline') &&
+      camSrc.includes('classifyRearLenses') &&
+      camSrc.includes('visibilitychange') &&
+      camSrc.includes('pagehide') &&
+      camSrc.includes('capture="environment"') &&
+      camSrc.includes('isDetectingRef'),
+    'CameraScanner missing Safari iOS / thermal throttling / native HDR capture guardrails'
+  );
+  assert.ok(
+    cropSrc.includes('h-12 w-12') &&
+      cropSrc.includes('- 90px') &&
+      cropSrc.includes('cssPreviewFilter') &&
+      cropSrc.includes('triggerHaptic'),
+    'CropEnhanceEditor missing 48px hit areas, -90px finger loupe, haptic or 60fps CSS preview'
+  );
+  assert.ok(
+    exportUiSrc.includes('Chia sẻ nhanh (Zalo / Lưu Tệp)') && exportUiSrc.includes('mobileAdvancedSheetOpen'),
+    'ExportStudio missing Web Share primary CTA or Mobile Bottom Sheet'
+  );
+  assert.ok(
+    storageModalSrc.includes('Chẩn đoán thiết bị') &&
+      storageModalSrc.includes('Giải phóng RAM tạm') &&
+      storageModalSrc.includes('visionClient.terminate()'),
+    'StorageManagerModal missing Device Diagnostics or RAM release button'
+  );
+  assert.ok(
+    cssSrc.includes('100dvh') &&
+      cssSrc.includes('overscroll-behavior-y: none') &&
+      cssSrc.includes('font-size: 16px') &&
+      htmlSrc.includes('viewport-fit=cover'),
+    'CSS/HTML missing 100dvh, overscroll-behavior-y, viewport-fit=cover or 16px anti-zoom guard'
+  );
+
+  console.log(
+    `  PASS: Device tiers (2800/2200/1800px), Mobile TaskQueue(1) peak=${peakJobs}, main entry=${entrySizeKb.toFixed(1)}kB with 6 lazy UI chunks + lazy worker libs, Camera HDR & Diagnostics RAM release verified.`
+  );
+}
+
 async function main() {
   const cv = await loadRealOpenCv();
   await verifyDistAndPwaAssets();
@@ -1671,7 +1828,8 @@ async function main() {
   await verifyStage4OfflineOcrSplitPaneAndPwa();
   await verifyVisionEngineV3HighResAntiGlareAndZeroLeaks(cv);
   await verifyFlatbedVisionEngineV4AndBenchmark(cv);
-  console.log('\nALL 16 VERIFICATION SUITES PASSED SUCCESSFULLY.');
+  await verifyMobilePerformanceAndNativeUxEngine();
+  console.log('\nALL 17 VERIFICATION SUITES PASSED SUCCESSFULLY.');
 }
 
 main().catch((err) => {

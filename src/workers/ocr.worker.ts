@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { createWorker, OEM, type RecognizeResult, type Worker as TesseractWorker } from 'tesseract.js';
+import type { RecognizeResult, Worker as TesseractWorker } from 'tesseract.js';
 import type {
   IOcrEngine,
   OcrProgressEvent,
@@ -282,6 +282,7 @@ class TesseractOcrEngine implements IOcrEngine {
     this.progressStage = 'initializing';
     this.progressRange = [0.25, 0.45];
 
+    const { createWorker, OEM } = await import('tesseract.js');
     const worker = await createWorker(language, OEM.LSTM_ONLY, {
       workerPath: `${origin}/wasm/tesseract/worker.min.js`,
       corePath: `${origin}/wasm/tesseract`,

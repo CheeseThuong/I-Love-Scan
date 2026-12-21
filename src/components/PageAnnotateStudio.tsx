@@ -210,7 +210,7 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
             onPointerMove={handleStagePointerMove}
             onPointerUp={handleStagePointerUp}
             onPointerCancel={handleStagePointerUp}
-            className={`relative inline-flex max-h-full max-w-full touch-none ${
+            className={`relative inline-flex max-h-full max-w-full touch-none select-none ${
               tool === 'redact' ? 'cursor-crosshair' : 'cursor-default'
             }`}
           >
@@ -218,7 +218,7 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
               blob={page.processedBlob}
               alt={`Biên tập trang ${pageNumber}`}
               draggable={false}
-              className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-170px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
+              className="max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-170px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
             />
 
             {/* Rendered Redaction Boxes */}
@@ -333,9 +333,11 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                             origH: ann.height,
                           });
                         }}
-                        className="absolute -bottom-2 -right-2 h-4 w-4 rounded-full border-2 border-white bg-indigo-600 shadow cursor-nwse-resize"
+                        className="absolute -bottom-5 -right-5 flex h-12 w-12 items-center justify-center touch-none cursor-nwse-resize"
                         title="Kéo để đổi kích thước"
-                      />
+                      >
+                        <span className="h-4 w-4 rounded-full border-2 border-white bg-indigo-600 shadow" />
+                      </button>
                     </>
                   )}
                 </div>

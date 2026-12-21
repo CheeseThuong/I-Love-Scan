@@ -19,6 +19,7 @@ import type {
   VisionResponse,
   WarpAndEnhanceWire,
 } from '../types/workers';
+import { releaseCanvas } from '../utils/canvasMemory';
 import {
   DEFAULT_FULL_FRAME_QUAD,
   MAX_OUTPUT_SIDE,
@@ -114,12 +115,16 @@ async function loadOpenCV(): Promise<CvModule> {
   return resolved;
 }
 
-async function initOnnxDetector(cv: CvModule): Promise<OnnxDocDetector> {
+async function initOnnxDetector(
+  cv: CvModule,
+  requestedThreads?: number
+): Promise<OnnxDocDetector> {
   if (onnxDetector) return onnxDetector;
 
   const origin = self.location.origin;
+  const maxAllowed = requestedThreads ?? 4;
   ortThreads = self.crossOriginIsolated
-    ? Math.min(4, Math.max(1, self.navigator?.hardwareConcurrency || 2))
+    ? Math.min(maxAllowed, Math.max(1, self.navigator?.hardwareConcurrency || 2))
     : 1;
   OnnxDocDetector.configureRuntime(`${origin}/wasm/ort/`, ortThreads);
 
@@ -162,11 +167,11 @@ function getStatus(): VisionEngineStatus {
   };
 }
 
-async function ensureInitialized(): Promise<VisionEngineStatus> {
+async function ensureInitialized(requestedThreads?: number): Promise<VisionEngineStatus> {
   if (!initPromise) {
     initPromise = (async () => {
       const cv = await loadOpenCV();
-      await initOnnxDetector(cv);
+      await initOnnxDetector(cv, requestedThreads);
       return getStatus();
     })();
   }
@@ -214,8 +219,7 @@ async function bitmapToRgbaMat(
     mat.data.set(imageData.data);
     return mat;
   } finally {
-    canvas.width = 0;
-    canvas.height = 0;
+    releaseCanvas(canvas);
   }
 }
 
@@ -289,10 +293,8 @@ async function rgbaMatToTransferables(
 
     return { processedImage, thumbnailImage, width, height };
   } finally {
-    canvas.width = 0;
-    canvas.height = 0;
-    thumbCanvas.width = 0;
-    thumbCanvas.height = 0;
+    releaseCanvas(canvas);
+    releaseCanvas(thumbCanvas);
   }
 }
 
@@ -698,7 +700,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
   try {
     switch (req.type) {
       case 'init': {
-        const status = await ensureInitialized();
+        const status = await ensureInitialized(req.payload?.wasmThreads);
         const res: VisionResponse = { id: req.id, ok: true, type: 'init', data: status };
         self.postMessage(res);
         break;

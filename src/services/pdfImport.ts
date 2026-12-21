@@ -1,4 +1,5 @@
 import { MAX_STORAGE_LONG_EDGE } from '../utils/geometry';
+import { releaseCanvas } from '../utils/canvasMemory';
 
 let pdfjsModulePromise: Promise<typeof import('pdfjs-dist')> | null = null;
 
@@ -84,8 +85,7 @@ export async function renderPdfToBlobs(
           );
         });
         // Release canvas backing store immediately for Safari iOS RAM safety
-        canvas.width = 0;
-        canvas.height = 0;
+        releaseCanvas(canvas);
         blobs.push(blob);
       } finally {
         page.cleanup();

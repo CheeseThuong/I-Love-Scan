@@ -454,7 +454,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               <BlobImage
                 blob={page.processedBlob}
                 alt={`Bản quét trang ${pageNumber}`}
-                className="max-h-[calc(100vh-220px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
+                className="max-h-[calc(100dvh-220px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
 
               {/* Word Bounding Box & Live Search/Selection Highlight Overlay */}

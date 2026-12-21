@@ -26,7 +26,7 @@ export interface TransferableImage {
 // ==================== VISION WORKER PROTOCOL ====================
 
 export type VisionRequest =
-  | { id: string; type: 'init' }
+  | { id: string; type: 'init'; payload?: { wasmThreads?: number } }
   | { id: string; type: 'get-status' }
   | {
       id: string;

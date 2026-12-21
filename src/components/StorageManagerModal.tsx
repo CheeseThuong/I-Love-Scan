@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Archive,
   CheckCircle2,
+  Cpu,
   Database,
   Download,
   HardDrive,
   Image as ImageIcon,
   Languages,
   Loader2,
+  MemoryStick,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -15,10 +18,14 @@ import {
   X,
 } from 'lucide-react';
 import type { ProcessedOutputFormat } from '../types/scanner';
+import { getDeviceProfile } from '../core/deviceProfile';
 import {
   getOutputFormatPreference,
   setOutputFormatPreference,
+  visionClient,
 } from '../services/workers/visionClient';
+import { ocrClient } from '../services/workers/ocrClient';
+import { exportClient } from '../services/workers/exportClient';
 import {
   clearExportHistoryCache,
   clearOcrLanguageCache,
@@ -49,19 +56,54 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   const [outputFormat, setOutputFormat] = useState<ProcessedOutputFormat>(() =>
     getOutputFormatPreference()
   );
+  const [workerState, setWorkerState] = useState(() => ({
+    vision: visionClient.isWorkerAlive,
+    ocr: ocrClient.isWorkerAlive,
+    export: exportClient.isWorkerAlive,
+  }));
+  const deviceProfile = getDeviceProfile();
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const syncWorkerState = useCallback(() => {
+    setWorkerState({
+      vision: visionClient.isWorkerAlive,
+      ocr: ocrClient.isWorkerAlive,
+      export: exportClient.isWorkerAlive,
+    });
+  }, []);
+
+  const handleReleaseTempRam = async () => {
+    setBusyLabel('Đang giải phóng RAM WASM & dừng các Worker rảnh...');
+    setBusyProgress(0.45);
+    try {
+      visionClient.terminate();
+      ocrClient.terminate();
+      exportClient.terminate();
+      syncWorkerState();
+      await refreshReport();
+      onNotify(
+        'Đã giải phóng RAM tạm (dừng Vision, OCR và Export Workers). Hệ thống sẽ tự khởi tạo lại mượt mà khi cần.'
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không thể giải phóng RAM tạm.');
+    } finally {
+      setBusyLabel(null);
+      setBusyProgress(0);
+    }
+  };
 
   const refreshReport = useCallback(async () => {
     setLoading(true);
     try {
       const next = await getDetailedStorageReport();
       setReport(next);
+      syncWorkerState();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Không thể đọc thông số bộ nhớ.');
     } finally {
       setLoading(false);
     }
-  }, [onError]);
+  }, [onError, syncWorkerState]);
 
   useEffect(() => {
     void refreshReport();
@@ -158,7 +200,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+        className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -317,7 +359,77 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                   </div>
                 </div>
 
-                {/* 2. Flatbed Vision v4 Image Encoding Quality Setting */}
+                {/* 2. Device Diagnostics & Temporary RAM Release (Mobile Anti-OOM) */}
+                <div className="rounded-xl border border-zinc-200 p-4 space-y-3 dark:border-zinc-800 tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                      <div>
+                        <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                          Chẩn đoán thiết bị & Bộ nhớ RAM tạm
+                        </h3>
+                        <p className="text-[11px] text-zinc-500">
+                          Tự động phân tầng độ phân giải & số luồng WASM chống tràn RAM
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={Boolean(busyLabel)}
+                      onClick={() => void handleReleaseTempRam()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 dark:border-indigo-500/30 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-950/70 transition"
+                    >
+                      <MemoryStick className="h-3.5 w-3.5" />
+                      Giải phóng RAM tạm
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                      <div className="text-zinc-500">Hồ sơ thiết bị</div>
+                      <div className="mt-0.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                        {deviceProfile.tierLabel}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        {deviceProfile.isIOS ? 'Safari iOS Guard' : deviceProfile.isMobile ? 'Mobile Guard' : 'Full Power'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                      <div className="text-zinc-500">Độ phân giải mục tiêu</div>
+                      <div className="mt-0.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                        {deviceProfile.maxOutputSide} px
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        Batch: {deviceProfile.batchConcurrency} trang/lần
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                      <div className="text-zinc-500">Số luồng Worker</div>
+                      <div className="mt-0.5 font-semibold text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1">
+                        <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                        {deviceProfile.wasmThreads} luồng
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        Idle GC: {deviceProfile.workerIdleTerminateMs > 0 ? `${Math.round(deviceProfile.workerIdleTerminateMs / 1000)}s` : 'Desktop'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-zinc-200/80 bg-zinc-50/80 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                      <div className="text-zinc-500">IndexedDB đang dùng</div>
+                      <div className="mt-0.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                        {formatBytes(report.indexedDbTotalBytes)}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        Workers: {[workerState.vision && 'Vision', workerState.ocr && 'OCR', workerState.export && 'Export'].filter(Boolean).join(', ') || 'Đang nghỉ'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Flatbed Vision v4 Image Encoding Quality Setting */}
                 <div className="rounded-xl border border-zinc-200 p-4 space-y-3 dark:border-zinc-800">
                   <div className="flex items-center gap-2">
                     <ImageIcon className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />

@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web/wasm';
+import type * as OrtTypes from 'onnxruntime-web/wasm';
 import type { Point2D, QuadPoints } from '../../types/scanner';
 import { clampQuad, cornerAnglesDeg, orderQuadPoints, quadArea } from '../../utils/geometry.ts';
 import { MatScope, type CvMat, type CvModule } from './cvTypes.ts';
@@ -57,9 +57,30 @@ export const DEFAULT_ONNX_CONFIG: OnnxModelConfig = {
  *
  * Live frames are resized to inputSize x inputSize (default 256) for 15–30 FPS.
  */
+let ortModulePromise: Promise<typeof OrtTypes> | null = null;
+let configuredWasmPaths: string | null = null;
+let configuredThreads = 1;
+
+async function loadOrtRuntime(): Promise<typeof OrtTypes> {
+  if (!ortModulePromise) {
+    ortModulePromise = import('onnxruntime-web/wasm').then((mod) => {
+      if (configuredWasmPaths) {
+        mod.env.wasm.wasmPaths = configuredWasmPaths;
+      }
+      mod.env.wasm.simd = true;
+      mod.env.wasm.numThreads = configuredThreads;
+      return mod;
+    });
+  }
+  const mod = await ortModulePromise;
+  if (configuredWasmPaths) mod.env.wasm.wasmPaths = configuredWasmPaths;
+  mod.env.wasm.numThreads = configuredThreads;
+  return mod;
+}
+
 export class OnnxDocDetector {
   private readonly cv: CvModule;
-  private session: ort.InferenceSession | null = null;
+  private session: OrtTypes.InferenceSession | null = null;
   private inputBuffer: Float32Array | null = null;
   private runQueue: Promise<unknown> = Promise.resolve();
 
@@ -73,9 +94,8 @@ export class OnnxDocDetector {
   }
 
   static configureRuntime(wasmPaths: string, numThreads: number): void {
-    ort.env.wasm.wasmPaths = wasmPaths;
-    ort.env.wasm.simd = true;
-    ort.env.wasm.numThreads = Math.max(1, numThreads);
+    configuredWasmPaths = wasmPaths;
+    configuredThreads = Math.max(1, numThreads);
   }
 
   /**
@@ -150,6 +170,7 @@ export class OnnxDocDetector {
     config?: Partial<OnnxModelConfig>
   ): Promise<OnnxOutputKind> {
     await this.release();
+    const ort = await loadOrtRuntime();
     this.config = sanitizeConfig({ ...DEFAULT_ONNX_CONFIG, ...(config ?? {}) });
     this.session = await ort.InferenceSession.create(bytes, {
       executionProviders: ['wasm'],
@@ -204,12 +225,13 @@ export class OnnxDocDetector {
     if (!session || !this.kind) return null;
 
     const cv = this.cv;
+    const ort = await loadOrtRuntime();
     const size = this.config.inputSize;
     const plane = size * size;
     const scope = new MatScope();
     const start = performance.now();
-    let tensor: ort.Tensor | null = null;
-    let outputs: ort.InferenceSession.OnnxValueMapType | null = null;
+    let tensor: OrtTypes.Tensor | null = null;
+    let outputs: OrtTypes.InferenceSession.OnnxValueMapType | null = null;
 
     try {
       // Resize full frame → size x size (aspect is intentionally stretched; outputs are
@@ -508,7 +530,7 @@ function isPlausible(quad: QuadPoints): boolean {
   return angles.every((a) => a > 30 && a < 150);
 }
 
-function disposeOutputs(outputs: ort.InferenceSession.OnnxValueMapType): void {
+function disposeOutputs(outputs: OrtTypes.InferenceSession.OnnxValueMapType): void {
   for (const key of Object.keys(outputs)) {
     try {
       outputs[key]?.dispose?.();

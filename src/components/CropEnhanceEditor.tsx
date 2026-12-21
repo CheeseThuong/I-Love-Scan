@@ -33,7 +33,9 @@ import type {
 } from '../types/scanner';
 import { useDebouncedRafCallback } from '../hooks/useDebouncedCallback';
 import { useObjectUrl } from '../hooks/useObjectUrl';
+import { getDeviceProfile } from '../core/deviceProfile';
 import { visionClient } from '../services/workers/visionClient';
+import { triggerHaptic } from '../utils/canvasMemory';
 import { DEFAULT_FULL_FRAME_QUAD, clamp01, clampQuad } from '../utils/geometry';
 import { BlobImage } from './BlobImage';
 
@@ -160,6 +162,13 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     w: page.width,
     h: page.height,
   });
+  const [isDraggingTone, setIsDraggingTone] = useState(false);
+  const committedToneRef = useRef({
+    brightness: page.brightness,
+    contrast: page.contrast,
+    antiGlare: page.antiGlare ?? 50,
+  });
+  const isMobileDevice = getDeviceProfile().isMobile;
 
   const imgBoxRef = useRef<HTMLDivElement | null>(null);
   const originalImgRef = useRef<HTMLImageElement | null>(null);
@@ -186,6 +195,12 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     setShowOriginalCompare(false);
     setLivePreviewBlob(null);
     setLiveDimensions({ w: page.width, h: page.height });
+    setIsDraggingTone(false);
+    committedToneRef.current = {
+      brightness: page.brightness,
+      contrast: page.contrast,
+      antiGlare: page.antiGlare ?? 50,
+    };
   }, [page.id]);
 
   useEffect(() => {
@@ -286,6 +301,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         if (seq !== warpSeqRef.current) return;
 
         // Render high-res processedBlob immediately in UI; persist to IndexedDB asynchronously!
+        committedToneRef.current = {
+          brightness: nextBrightness,
+          contrast: nextContrast,
+          antiGlare: nextAntiGlare,
+        };
         setLivePreviewBlob(result.processedBlob);
         setLiveDimensions({ w: result.width, h: result.height });
         setProcessMs(result.durationMs);
@@ -334,7 +354,8 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     ]
   );
 
-  // Performance Guardrail: 120ms debounce + rAF before sending slider changes to Vision Worker
+  // Performance Guardrail: 150ms debounce + rAF before sending slider changes to Vision Worker;
+  // while dragging on mobile/desktop, instant 60fps CSS filter preview runs with zero Worker lag.
   const debouncedToneApply = useDebouncedRafCallback(
     (nextBrightness: number, nextContrast: number, nextAntiGlare: number) => {
       void applyWarpAndEnhance({
@@ -343,23 +364,61 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         antiGlare: nextAntiGlare,
       });
     },
-    120
+    150
   );
+
+  const commitToneOnRelease = (
+    nextBrightness = brightness,
+    nextContrast = contrast,
+    nextAntiGlare = antiGlare
+  ) => {
+    setIsDraggingTone(false);
+    debouncedToneApply.cancel();
+    const committed = committedToneRef.current;
+    if (
+      committed.brightness !== nextBrightness ||
+      committed.contrast !== nextContrast ||
+      committed.antiGlare !== nextAntiGlare
+    ) {
+      void applyWarpAndEnhance({
+        brightness: nextBrightness,
+        contrast: nextContrast,
+        antiGlare: nextAntiGlare,
+      });
+    }
+  };
 
   const handleBrightnessChange = (val: number) => {
     setBrightness(val);
-    debouncedToneApply.trigger(val, contrast, antiGlare);
+    if (!isDraggingTone || !isMobileDevice) {
+      debouncedToneApply.trigger(val, contrast, antiGlare);
+    }
   };
 
   const handleContrastChange = (val: number) => {
     setContrast(val);
-    debouncedToneApply.trigger(brightness, val, antiGlare);
+    if (!isDraggingTone || !isMobileDevice) {
+      debouncedToneApply.trigger(brightness, val, antiGlare);
+    }
   };
 
   const handleAntiGlareChange = (val: number) => {
     setAntiGlare(val);
-    debouncedToneApply.trigger(brightness, contrast, val);
+    if (!isDraggingTone || !isMobileDevice) {
+      debouncedToneApply.trigger(brightness, contrast, val);
+    }
   };
+
+  // Instant 60fps CSS filter preview while user drags tone sliders before Worker finishes
+  const cssPreviewFilter = (() => {
+    const dB = brightness - committedToneRef.current.brightness;
+    const dC = contrast - committedToneRef.current.contrast;
+    const dG = antiGlare - committedToneRef.current.antiGlare;
+    if (!isDraggingTone && dB === 0 && dC === 0 && dG === 0) return undefined;
+    const bFactor = Math.max(0.55, Math.min(1.6, 1 + dB * 0.008 - dG * 0.0012));
+    const cFactor = Math.max(0.6, Math.min(1.75, 1 + dC * 0.011 + dG * 0.0022));
+    return `brightness(${bFactor.toFixed(3)}) contrast(${cFactor.toFixed(3)})`;
+  })();
 
   const handleReprocessFromOriginal = async () => {
     setIsDetecting(true);
@@ -401,6 +460,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
       setDetectionMethod(result.method);
       setDetectionConfidence(result.confidence);
       setDetectMs(result.durationMs);
+      triggerHaptic(10);
       await applyWarpAndEnhance({
         corners: result.corners,
         detectionMethod: result.method,
@@ -481,6 +541,9 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   };
 
   const handlePointerUp = () => {
+    if (dragTarget) {
+      triggerHaptic(10);
+    }
     setDragTarget(null);
     setLoupePoint(null);
   };
@@ -747,6 +810,10 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
             min={-50}
             max={50}
             value={brightness}
+            onPointerDown={() => setIsDraggingTone(true)}
+            onPointerUp={() => commitToneOnRelease()}
+            onPointerCancel={() => commitToneOnRelease()}
+            onTouchEnd={() => commitToneOnRelease()}
             onChange={(e) => handleBrightnessChange(Number(e.target.value))}
             className="w-full accent-indigo-600"
           />
@@ -767,6 +834,10 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
             min={-50}
             max={50}
             value={contrast}
+            onPointerDown={() => setIsDraggingTone(true)}
+            onPointerUp={() => commitToneOnRelease()}
+            onPointerCancel={() => commitToneOnRelease()}
+            onTouchEnd={() => commitToneOnRelease()}
             onChange={(e) => handleContrastChange(Number(e.target.value))}
             className="w-full accent-indigo-600"
           />
@@ -787,6 +858,10 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
             min={0}
             max={100}
             value={antiGlare}
+            onPointerDown={() => setIsDraggingTone(true)}
+            onPointerUp={() => commitToneOnRelease()}
+            onPointerCancel={() => commitToneOnRelease()}
+            onTouchEnd={() => commitToneOnRelease()}
             onChange={(e) => handleAntiGlareChange(Number(e.target.value))}
             className="w-full accent-indigo-600"
           />
@@ -847,7 +922,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
           {mode === 'crop' ? (
             <div
               ref={imgBoxRef}
-              className="relative inline-flex max-h-full max-w-full items-center justify-center touch-none"
+              className="relative inline-flex max-h-full max-w-full items-center justify-center touch-none select-none"
             >
               {originalUrl && (
                 <img
@@ -855,7 +930,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                   src={originalUrl}
                   alt="Ảnh gốc hiệu chỉnh 4 góc"
                   draggable={false}
-                  className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
+                  className="max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-165px)] max-w-full rounded bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
                 />
               )}
 
@@ -902,7 +977,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                 ))}
               </svg>
 
-              {/* 4 Tangent Edge Midpoint Handles */}
+              {/* 4 Tangent Edge Midpoint Handles (48x48px invisible touch hit area) */}
               {midpoints.map((mid, idx) => (
                 <button
                   key={`edge-${idx}`}
@@ -926,13 +1001,15 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                       setLoupePoint({ x: mid.x, y: mid.y });
                     }
                   }}
-                  className="absolute h-2.5 w-6 rounded-full bg-white border-2 border-indigo-600 shadow-md hover:scale-125 transition-transform touch-none cursor-move"
+                  className="group absolute flex h-12 w-12 items-center justify-center touch-none select-none cursor-move"
                   aria-label={`Kéo cạnh giữa ${idx + 1}`}
                   title="Kéo cạnh giữa"
-                />
+                >
+                  <span className="h-2.5 w-7 rounded-full bg-white border-2 border-indigo-600 shadow-md group-hover:scale-125 group-active:scale-125 transition-transform" />
+                </button>
               ))}
 
-              {/* 4 Corner Handles */}
+              {/* 4 Corner Handles (48x48px invisible touch hit area wrapping crisp 22px target) */}
               {corners.map((corner, idx) => {
                 const labels = ['TL', 'TR', 'BR', 'BL'];
                 return (
@@ -946,18 +1023,43 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                       setDragTarget({ kind: 'corner', index: idx });
                       setLoupePoint(corner);
                     }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-[9px] font-semibold text-white border-2 border-white shadow-md hover:scale-110 active:scale-125 transition touch-none cursor-grab active:cursor-grabbing"
+                    className="group absolute -translate-x-1/2 -translate-y-1/2 flex h-12 w-12 items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing"
                     aria-label={`Kéo góc ${labels[idx]}`}
                   >
-                    {labels[idx]}
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[9px] font-semibold text-white border-2 border-white shadow-md group-hover:scale-110 group-active:scale-125 transition">
+                      {labels[idx]}
+                    </span>
                   </button>
                 );
               })}
+
+              {/* Mobile Finger-Offset 2.5x Loupe anchored -90px above pointer (jumps to opposite corner near top edge) */}
+              {loupePoint && isMobileDevice && loupePoint.y >= 0.35 && (
+                <div
+                  style={{
+                    left: `${Math.max(16, Math.min(84, loupePoint.x * 100))}%`,
+                    top: `${loupePoint.y * 100}%`,
+                    transform: 'translate(-50%, calc(-100% - 90px))',
+                  }}
+                  className="pointer-events-none absolute z-30 flex flex-col items-center gap-1"
+                >
+                  <div className="overflow-hidden rounded-full border-2 border-indigo-600 bg-zinc-950 shadow-xl ring-2 ring-white/80 dark:ring-zinc-900">
+                    <canvas ref={loupeCanvasRef} width={132} height={132} className="block" />
+                  </div>
+                  <span className="rounded-full bg-zinc-900/85 px-2 py-0.5 text-[10px] font-semibold text-white tabular-nums backdrop-blur-sm">
+                    2.5×
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
             <div
-              style={{ transform: `scale(${zoom})`, transformOrigin: 'center center' }}
-              className="transition-transform duration-150"
+              style={{
+                transform: `scale(${zoom})`,
+                transformOrigin: 'center center',
+                filter: showOriginalCompare ? undefined : cssPreviewFilter,
+              }}
+              className="transition-transform duration-150 will-change-transform"
             >
               <BlobImage
                 blob={
@@ -966,13 +1068,13 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                     : (livePreviewBlob ?? page.processedBlob)
                 }
                 alt={showOriginalCompare ? 'Ảnh gốc' : 'Bản quét đã xử lý'}
-                className="max-h-[calc(100vh-230px)] lg:max-h-[calc(100vh-165px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
+                className="max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-165px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />
             </div>
           )}
 
-          {/* 2.5x Precision Magnifier Loupe (Auto-Dodges Finger to Opposite Canvas Corner) */}
-          {mode === 'crop' && loupePoint && (
+          {/* 2.5x Precision Magnifier Loupe (Desktop & Top-Edge Opposite-Corner Dodge on Mobile) */}
+          {mode === 'crop' && loupePoint && (!isMobileDevice || loupePoint.y < 0.35) && (
             <div
               className={`pointer-events-none absolute ${loupePositionClass} z-30 flex flex-col items-center gap-1 transition-all duration-150`}
             >
@@ -1230,7 +1332,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
 
       {/* Mobile Collapsible Bottom Sheet Inspector (Thumb-Friendly) */}
       {mobileSheetOpen && (
-        <div className="lg:hidden fixed inset-x-0 bottom-[62px] z-30 flex flex-col max-h-[62vh] rounded-t-2xl border-t border-zinc-200 bg-white/95 backdrop-blur-md shadow-2xl dark:border-zinc-800 dark:bg-zinc-950/95">
+        <div className="lg:hidden fixed inset-x-0 bottom-[62px] z-30 flex flex-col max-h-[62dvh] rounded-t-2xl border-t border-zinc-200 bg-white/95 backdrop-blur-md shadow-2xl dark:border-zinc-800 dark:bg-zinc-950/95 pb-safe">
           <button
             type="button"
             onClick={() => setMobileSheetOpen(false)}

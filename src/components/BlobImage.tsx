@@ -4,24 +4,20 @@ import { useObjectUrl } from '../hooks/useObjectUrl';
 interface BlobImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
   blob: Blob | null | undefined;
   /**
-   * Performance Guardrail:
-   * When true, observes visibility via IntersectionObserver so ObjectURLs are ONLY
-   * created while the thumbnail is inside/near the viewport and revoked immediately
-   * when scrolled away — enabling smooth 60fps scrolling even with 100+ pages.
+   * Performance & Anti-OOM Guardrail:
+   * Uses IntersectionObserver (default rootMargin: '200px') so ObjectURLs are ONLY
+   * allocated for thumbnails near the active viewport and immediately revoked via
+   * URL.revokeObjectURL() when scrolled out of range or unmounted.
    */
   lazy?: boolean;
   rootMargin?: string;
   fallback?: React.ReactNode;
 }
 
-/**
- * Renders a Blob safely using useObjectUrl(), guaranteeing URL.revokeObjectURL()
- * on unmount, visibility exit (when lazy), or Blob update (Engineering Rule 3).
- */
 export const BlobImage: React.FC<BlobImageProps> = ({
   blob,
   lazy = false,
-  rootMargin = '280px 0px',
+  rootMargin = '200px',
   fallback = null,
   alt = '',
   className,
@@ -68,6 +64,7 @@ export const BlobImage: React.FC<BlobImageProps> = ({
           <img
             src={objectUrl}
             alt={alt}
+            loading="lazy"
             decoding="async"
             className={className}
             {...rest}
@@ -85,5 +82,14 @@ export const BlobImage: React.FC<BlobImageProps> = ({
     return <>{fallback}</>;
   }
 
-  return <img src={objectUrl} alt={alt} decoding="async" className={className} {...rest} />;
+  return (
+    <img
+      src={objectUrl}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      className={className}
+      {...rest}
+    />
+  );
 };

@@ -17,7 +17,9 @@ import {
   Scissors,
   Share2,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
+  X,
 } from 'lucide-react';
 import type {
   DocxContentMode,
@@ -156,6 +158,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
     appliedQuality?: number;
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [mobileAdvancedSheetOpen, setMobileAdvancedSheetOpen] = useState(false);
 
   useEffect(() => {
     setTitle(activeDoc.title);
@@ -670,6 +673,58 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 )}
               </div>
 
+              {/* Mobile Bottom Sheet Trigger for Advanced PDF Inspector (Watermark, Page Numbers, Security) */}
+              <div className="md:hidden border-t border-zinc-200/80 pt-3 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setMobileAdvancedSheetOpen(true)}
+                  className="w-full flex items-center justify-between rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs font-medium text-zinc-800 active:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <SlidersHorizontal className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    Số trang · Watermark · Bảo mật AES-256
+                  </span>
+                  <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                    Tùy chỉnh
+                  </span>
+                </button>
+              </div>
+
+              {/* Advanced PDF Options (Inline on Desktop >= 768px, Bottom Sheet on Mobile < 768px) */}
+              <div
+                className={
+                  mobileAdvancedSheetOpen
+                    ? 'fixed inset-0 z-50 flex flex-col justify-end bg-zinc-950/55 backdrop-blur-xs md:static md:block md:bg-transparent md:backdrop-blur-none'
+                    : 'hidden md:block space-y-4'
+                }
+                onClick={() => {
+                  if (mobileAdvancedSheetOpen) setMobileAdvancedSheetOpen(false);
+                }}
+              >
+                <div
+                  className={
+                    mobileAdvancedSheetOpen
+                      ? 'max-h-[78dvh] overflow-y-auto rounded-t-2xl border-t border-zinc-200 bg-white p-5 pb-safe space-y-4 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 md:max-h-none md:overflow-visible md:rounded-none md:border-0 md:bg-transparent md:p-0 md:shadow-none'
+                      : 'space-y-4'
+                  }
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {mobileAdvancedSheetOpen && (
+                    <div className="md:hidden flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-800">
+                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        Tùy chọn PDF nâng cao
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMobileAdvancedSheetOpen(false)}
+                        className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        aria-label="Đóng bảng tùy chọn"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+
               {/* Vietnamese Page Numbers (6 Positions) & Header/Footer */}
               <div className="border-t border-zinc-200/80 pt-4 space-y-3 dark:border-zinc-800">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -923,6 +978,8 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                   </label>
                 </div>
               </div>
+                </div>
+              </div>
 
               {/* Before / After Compression Comparison Readout */}
               {compressionSummary && (
@@ -970,19 +1027,21 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                   <>
                     <button
                       type="button"
+                      onClick={() => void handleShareRecord(latestExport)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-700 transition md:bg-white md:border md:border-zinc-200 md:text-zinc-700 md:hover:bg-zinc-50 md:dark:border-zinc-700 md:dark:bg-zinc-800 md:dark:text-zinc-200"
+                    >
+                      <Share2 className="h-4 w-4" />
+                      {webShareAvailable
+                        ? 'Chia sẻ nhanh (Zalo / Lưu Tệp)'
+                        : 'Chia sẻ / Lưu tệp'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => downloadBlob(latestExport.blob, latestExport.fileName)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
                     >
                       <Download className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                       Tải xuống
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleShareRecord(latestExport)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                    >
-                      <Share2 className="h-4 w-4" />
-                      {webShareAvailable ? 'Chia sẻ' : 'Chia sẻ / Tải'}
                     </button>
                   </>
                 )}

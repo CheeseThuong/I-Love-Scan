@@ -74,7 +74,6 @@ import { usePwaStatus } from './hooks/usePwaStatus';
 import { visionClient } from './services/workers/visionClient';
 import { ocrClient } from './services/workers/ocrClient';
 import { exportClient } from './services/workers/exportClient';
-import { renderPdfToBlobs } from './services/pdfImport';
 import { downloadBlob, formatBytes, formatDateTime } from './utils/format';
 import { suggestDocumentTitleFromOcr } from './utils/autoName';
 import { FULL_IMAGE_QUAD, cloneQuad } from './utils/geometry';
@@ -193,19 +192,40 @@ export function App() {
     };
   }, []);
 
-  // Warm up OpenCV.js + ONNX inside vision.worker.ts
+  // Defer Vision Worker warm-up until after first paint for fast 4G cold start
   useEffect(() => {
     let cancelled = false;
-    visionClient
-      .init()
-      .then((status) => {
-        if (!cancelled) setVisionStatus(status);
-      })
-      .catch((err) => {
-        console.error('[App] Vision worker init failed:', err);
-      });
+    const warmUp = () => {
+      if (cancelled) return;
+      visionClient
+        .init()
+        .then((status) => {
+          if (!cancelled) setVisionStatus(status);
+        })
+        .catch((err) => {
+          console.error('[App] Vision worker init failed:', err);
+        });
+    };
+
+    const idleCb = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+
+    if (typeof idleCb === 'function') {
+      const id = idleCb(warmUp, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        (window as Window & { cancelIdleCallback?: (h: number) => void }).cancelIdleCallback?.(id);
+      };
+    }
+
+    const timer = window.setTimeout(warmUp, 450);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -496,6 +516,7 @@ export function App() {
               detail: 'Đang dựng trang bằng pdfjs-dist worker...',
               progress: 0.08,
             });
+            const { renderPdfToBlobs } = await import('./services/pdfImport');
             const pdfBlobs = await renderPdfToBlobs(file, ({ currentPage, totalPages }) => {
               setPendingSkeletonCount(totalPages);
               setProgressHud({
@@ -1530,7 +1551,7 @@ export function App() {
   );
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-white text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="flex h-[100dvh] min-h-[100dvh] w-full overflow-hidden bg-white text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       {/* Sonner Toast Container (Theme-Aware Light/Dark + Undo Action) */}
       <Toaster
         position="bottom-right"
@@ -1540,16 +1561,16 @@ export function App() {
         }}
       />
 
-      {/* Collapsible Desktop Left Sidebar */}
+      {/* Collapsible Desktop Left Sidebar (Hidden below md / 768px) */}
       {!sidebarCollapsed && (
-        <aside className="hidden lg:flex w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800">
+        <aside className="hidden md:flex w-64 shrink-0 border-r border-zinc-200 dark:border-zinc-800">
           {renderSidebarContent()}
         </aside>
       )}
 
-      {/* Mobile Slide-Over Drawer */}
+      {/* Mobile Slide-Over Drawer (< 768px) */}
       {mobileDrawerOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
+        <div className="fixed inset-0 z-40 flex md:hidden">
           <div
             className="fixed inset-0 bg-zinc-950/50 backdrop-blur-xs"
             onClick={() => setMobileDrawerOpen(false)}
@@ -1568,7 +1589,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
-              className="lg:hidden flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+              className="md:hidden flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
               aria-label="Mở thư viện tài liệu"
             >
               <Menu className="h-4 w-4" />
@@ -1578,7 +1599,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
-                className="hidden lg:flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
+                className="hidden md:flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
                 title="Mở thanh bên"
                 aria-label="Mở thanh bên"
               >
@@ -1633,8 +1654,8 @@ export function App() {
             </div>
           </div>
 
-          {/* Desktop Center Segmented Navigation */}
-          <nav className="hidden lg:flex items-center gap-0.5 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-900">
+          {/* Tablet & Desktop Center Segmented Navigation (>= 768px) */}
+          <nav className="hidden md:flex items-center gap-0.5 rounded-xl border border-zinc-200 bg-zinc-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-900">
             {[
               { id: 'grid' as const, label: 'Lưới trang', icon: LayoutGrid },
               { id: 'crop' as const, label: 'Chỉnh sửa', icon: Crop },
@@ -1649,7 +1670,8 @@ export function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  title={tab.label}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 lg:px-3 py-1.5 text-xs font-medium transition ${
                     isActive
                       ? 'bg-white text-zinc-950 shadow-sm dark:bg-zinc-800 dark:text-white'
                       : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
@@ -1660,7 +1682,7 @@ export function App() {
                       isActive ? 'text-indigo-600 dark:text-indigo-400' : ''
                     }`}
                   />
-                  {tab.label}
+                  <span className="hidden lg:inline">{tab.label}</span>
                 </button>
               );
             })}
@@ -1749,7 +1771,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setCameraOpen(true)}
-              className="hidden lg:inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white hover:bg-indigo-700 transition"
+              className="hidden md:inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white hover:bg-indigo-700 transition"
             >
               <Camera className="h-3.5 w-3.5" />
               Camera
@@ -1929,8 +1951,8 @@ export function App() {
           )}
         </main>
 
-        {/* Mobile Sticky Bottom Navigation (Minimalist Studio, Solid Indigo Primary CTA) */}
-        <nav className="lg:hidden pb-safe border-t border-zinc-200 bg-white/95 backdrop-blur-md px-2 pt-1.5 dark:border-zinc-800 dark:bg-zinc-950/95">
+        {/* Mobile Sticky Bottom Navigation (< 768px: 4 tabs + center Camera FAB) */}
+        <nav className="md:hidden pb-safe border-t border-zinc-200 bg-white/95 backdrop-blur-md px-2 pt-1.5 dark:border-zinc-800 dark:bg-zinc-950/95">
           <div className="grid grid-cols-5 items-end">
             <button
               type="button"

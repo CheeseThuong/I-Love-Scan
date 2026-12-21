@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 
-import { PDFDocument, rgb, degrees, type PDFFont, type PDFImage } from '@cantoo/pdf-lib';
-import fontkit from '@pdf-lib/fontkit';
+import type { PDFFont, PDFImage } from '@cantoo/pdf-lib';
+import { releaseCanvas } from '../utils/canvasMemory';
 import type {
   DocxExportOptions,
   ImageBatchExportOptions,
@@ -43,7 +43,7 @@ async function loadVietnameseFontBytes(): Promise<Uint8Array> {
   return cachedRobotoBytes;
 }
 
-function hexToPdfRgb(hex: string) {
+function hexToPdfRgb(hex: string, rgbFn: (r: number, g: number, b: number) => ReturnType<typeof import('@cantoo/pdf-lib').rgb>) {
   const cleaned = hex.replace('#', '').trim();
   const full =
     cleaned.length === 3
@@ -53,12 +53,12 @@ function hexToPdfRgb(hex: string) {
           .join('')
       : cleaned;
   if (!/^[0-9a-fA-F]{6}$/.test(full)) {
-    return rgb(0.28, 0.32, 0.4);
+    return rgbFn(0.28, 0.32, 0.4);
   }
   const r = parseInt(full.slice(0, 2), 16) / 255;
   const g = parseInt(full.slice(2, 4), 16) / 255;
   const b = parseInt(full.slice(4, 6), 16) / 255;
-  return rgb(r, g, b);
+  return rgbFn(r, g, b);
 }
 
 function sanitizePdfText(font: PDFFont, rawText: string): string {
@@ -320,8 +320,7 @@ async function renderFlattenedPage(params: {
         height: outH,
       };
     } finally {
-      canvas.width = 0;
-      canvas.height = 0;
+      releaseCanvas(canvas);
     }
   } finally {
     bitmap.close();
@@ -343,7 +342,11 @@ async function buildSinglePdfBytes(params: {
   onPageProgress?: (idx: number, total: number) => void;
 }): Promise<BuildPdfResult> {
   const { pages, signatureMap, options, maxLongEdge, jpegQuality, onPageProgress } = params;
-  const fontBytes = await loadVietnameseFontBytes();
+  const [{ PDFDocument, rgb, degrees }, { default: fontkit }, fontBytes] = await Promise.all([
+    import('@cantoo/pdf-lib'),
+    import('@pdf-lib/fontkit'),
+    loadVietnameseFontBytes(),
+  ]);
 
   const pdfDoc = await PDFDocument.create();
   // Engineering Rule 4: Register @pdf-lib/fontkit & embed Vietnamese Roboto-Regular.ttf
@@ -382,8 +385,8 @@ async function buildSinglePdfBytes(params: {
   const safeWatermark = options.watermarkText.trim()
     ? sanitizePdfText(viFont, options.watermarkText.trim())
     : '';
-  const watermarkRgb = hexToPdfRgb(options.watermarkColor || '#4f46e5');
-  const pageNumRgb = hexToPdfRgb(options.pageNumberColor || '#475569');
+  const watermarkRgb = hexToPdfRgb(options.watermarkColor || '#4f46e5', rgb);
+  const pageNumRgb = hexToPdfRgb(options.pageNumberColor || '#475569', rgb);
   const safeHeader = options.headerText.trim()
     ? sanitizePdfText(viFont, options.headerText.trim())
     : '';

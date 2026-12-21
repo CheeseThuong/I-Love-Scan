@@ -1,3 +1,4 @@
+import { getDeviceProfile } from '../../core/deviceProfile';
 import type {
   DocxExportOptions,
   ImageBatchExportOptions,
@@ -10,6 +11,7 @@ import type {
   ExportRequest,
   ExportSignatureAssetInput,
 } from '../../types/workers';
+import { TaskQueue } from '../../utils/serialQueue';
 
 export interface ExportProgressCallback {
   (progress: { status: string; progress: number }): void;
@@ -36,8 +38,35 @@ class ExportWorkerClient {
   private worker: Worker | null = null;
   private seq = 0;
   private readonly pending = new Map<string, PendingExport>();
+  private readonly queue = new TaskQueue(1);
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  get isWorkerAlive(): boolean {
+    return this.worker !== null;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleTerminate(): void {
+    this.clearIdleTimer();
+    const { workerIdleTerminateMs } = getDeviceProfile();
+    if (workerIdleTerminateMs <= 0 || this.pending.size > 0) return;
+
+    // Auto-terminate heavy PDF/DOCX/ZIP Export worker after 20s idle on Mobile to reclaim RAM
+    this.idleTimer = setTimeout(() => {
+      if (this.pending.size === 0 && this.worker) {
+        this.terminate();
+      }
+    }, workerIdleTerminateMs);
+  }
 
   private getWorker(): Worker {
+    this.clearIdleTimer();
     if (!this.worker) {
       this.worker = new Worker(
         new URL('../../workers/export.worker.ts', import.meta.url),
@@ -68,6 +97,7 @@ class ExportWorkerClient {
         } else {
           entry.reject(new Error(msg.error));
         }
+        this.scheduleIdleTerminate();
       };
       this.worker.onerror = (err) => {
         const error = new Error(err.message || 'Export worker error');
@@ -75,6 +105,7 @@ class ExportWorkerClient {
           entry.reject(error);
         }
         this.pending.clear();
+        this.scheduleIdleTerminate();
       };
     }
     return this.worker;
@@ -84,10 +115,12 @@ class ExportWorkerClient {
     req: ExportRequest,
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
-    const worker = this.getWorker();
-    return new Promise<ExportOutput>((resolve, reject) => {
-      this.pending.set(req.id, { resolve, reject, onProgress });
-      worker.postMessage(req);
+    return this.queue.enqueue(() => {
+      const worker = this.getWorker();
+      return new Promise<ExportOutput>((resolve, reject) => {
+        this.pending.set(req.id, { resolve, reject, onProgress });
+        worker.postMessage(req);
+      });
     });
   }
 
@@ -153,6 +186,15 @@ class ExportWorkerClient {
       },
       onProgress
     );
+  }
+
+  terminate(): void {
+    this.clearIdleTimer();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+      this.pending.clear();
+    }
   }
 }
 

@@ -175,7 +175,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         <div
           style={{
             width: `${Math.round(88 * zoom)}vw`,
-            height: `${Math.round(82 * zoom)}vh`,
+            height: `${Math.round(82 * zoom)}dvh`,
           }}
           className="flex items-center justify-center transition-all duration-150"
         >
