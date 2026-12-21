@@ -10,7 +10,7 @@
     "preview": "vite preview --host",
     "prepare-assets": "node scripts/prepare-assets.mjs",
     "verify": "node scripts/verify-scanner.mjs",
-    "test:e2e": "playwright test",
+    "test:e2e": "node scripts/run-e2e.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -1229,13 +1229,13 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           })}
         </div>
 
-        {/* Standardized Mobile Shutter Bar: Left (Hủy + Thư viện/HDR) | Center (72x72px Shutter + Auto Ring) | Right (Hoàn thành (N) + Thumbnail) */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
+        {/* Standardized Mobile Shutter Bar: fits cleanly even on narrow 360px phones */}
+        <div className="flex items-center justify-between gap-1 -mx-1.5 sm:mx-0">
+          <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
             <button
               type="button"
               onClick={onClose}
-              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center rounded-xl px-2 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-white/10"
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center rounded-xl px-1.5 text-[11px] font-semibold text-zinc-200 hover:bg-white/10"
             >
               <span>Hủy</span>
             </button>
@@ -1243,17 +1243,17 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             <button
               type="button"
               onClick={() => galleryInputRef.current?.click()}
-              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-1.5 text-[10px] text-slate-300 hover:bg-white/10"
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[10px] text-slate-300 hover:bg-white/10"
               title="Chọn ảnh từ thư viện"
             >
               <ImagePlus className="h-4 w-4" />
-              <span>Thư viện</span>
+              <span>Ảnh</span>
             </button>
 
             <button
               type="button"
               onClick={() => nativeCameraInputRef.current?.click()}
-              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-2 py-1.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition"
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-1 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition"
               title="Chụp thẳng bằng Camera gốc 12MP HDR của máy rồi tự cân phẳng v4"
             >
               <Smartphone className="h-4 w-4 text-indigo-300" />
@@ -1311,22 +1311,22 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             type="button"
             disabled={captured.length === 0 || composingCccd}
             onClick={() => onComplete(captured)}
-            className="flex min-h-[44px] items-center gap-2 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums transition"
+            className="flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums transition"
           >
             {captured.length > 0 && (
-              <span className="relative h-8 w-6 shrink-0 overflow-hidden rounded border border-white/40 bg-black">
+              <span className="relative h-7 w-5 shrink-0 overflow-hidden rounded border border-white/40 bg-black">
                 <BlobImage
                   blob={captured[captured.length - 1].precomposed?.thumbnailBlob ?? captured[captured.length - 1].blob}
                   alt="Trang vừa chụp"
                   className="h-full w-full object-cover"
                 />
-                <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500 px-0.5 text-[9px] font-bold text-slate-950">
+                <span className="absolute -right-1 -top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500 px-0.5 text-[8px] font-bold text-slate-950">
                   {captured.length}
                 </span>
               </span>
             )}
-            <span className="inline-flex items-center gap-1 whitespace-nowrap">
-              <Check className="h-4 w-4" />
+            <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+              <Check className="h-3.5 w-3.5 shrink-0" />
               Hoàn thành ({captured.length})
             </span>
           </button>

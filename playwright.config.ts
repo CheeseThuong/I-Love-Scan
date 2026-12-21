@@ -21,10 +21,10 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'npm.cmd run preview -- --port 4173 --strictPort --host 127.0.0.1',
+    command: 'node node_modules/vite/bin/vite.js preview --port 4173 --strictPort --host 127.0.0.1',
     url: 'https://127.0.0.1:4173',
     ignoreHTTPSErrors: true,
-    reuseExistingServer: false,
+    reuseExistingServer: true,
     timeout: 45_000,
   },
   projects: [

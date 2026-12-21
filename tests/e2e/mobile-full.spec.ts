@@ -110,8 +110,8 @@ async function waitForProcessingDone(page: Page, expectedPageCount?: number) {
         bodyText.includes('Đang xử lý OpenCV');
       if (busy) return false;
       if (typeof targetCount === 'number') {
-        const imgs = document.querySelectorAll('main img[alt^="Trang "]');
-        return imgs.length >= targetCount;
+        const cards = document.querySelectorAll('main button[aria-label^="Chọn trang "]');
+        return cards.length >= targetCount;
       }
       return true;
     },
@@ -452,6 +452,11 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     await auditMobileViewportAndButtons(page, `${projectName}:AnnotateStudio`);
 
     const annotateImg = page.locator('main img[alt^="Biên tập trang"]');
+    await expect(annotateImg).toBeVisible();
+    await page.waitForFunction(() => {
+      const img = document.querySelector('main img[alt^="Biên tập trang"]') as HTMLImageElement | null;
+      return Boolean(img && img.complete && img.naturalWidth > 0 && img.getBoundingClientRect().width > 120);
+    });
     const stageBox = await annotateImg.boundingBox();
     expect(stageBox).not.toBeNull();
     await page.mouse.move(stageBox!.x + stageBox!.width * 0.2, stageBox!.y + stageBox!.height * 0.25);
@@ -502,10 +507,13 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     await page.getByRole('button', { name: /Word \(\.docx\)/ }).click();
     await page.getByRole('button', { name: /Tạo tệp Word \.docx/ }).click();
     await page.waitForFunction(
-      () => (document.body.innerText || '').includes('.docx'),
+      () =>
+        (document.body.innerText || '').includes('.docx"') ||
+        (document.body.innerText || '').includes('DOCX'),
       undefined,
       { timeout: 45_000 }
     );
+    await page.waitForTimeout(250);
 
     const dbAfterExport = await readIndexedDbState(page);
     const pdfExp = dbAfterExport.exports.find((e) => e.format.includes('pdf'));

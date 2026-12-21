@@ -1142,7 +1142,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                   }}
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    e.currentTarget.setPointerCapture(e.pointerId);
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Safari/WebKit compatibility
+                    }
                     const pt = getNormalizedPointer(e);
                     if (pt) {
                       setDragTarget({
@@ -1172,7 +1176,11 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
                     style={{ left: `${corner.x * 100}%`, top: `${corner.y * 100}%` }}
                     onPointerDown={(e) => {
                       e.stopPropagation();
+                      try {
                       e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Safari/WebKit compatibility
+                    }
                       setDragTarget({ kind: 'corner', index: idx });
                       setLoupePoint(corner);
                     }}

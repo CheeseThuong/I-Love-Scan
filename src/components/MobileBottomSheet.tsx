@@ -47,7 +47,11 @@ export const MobileBottomSheet: React.FC<MobileBottomSheetProps> = ({
     }
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea, a')) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/WebKit compatibility
+    }
     dragStartYRef.current = e.clientY;
     setDragOffsetY(0);
   };

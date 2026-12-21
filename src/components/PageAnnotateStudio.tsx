@@ -76,10 +76,16 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
   const [selectedRedactionId, setSelectedRedactionId] = useState<string | null>(null);
   const [dragOp, setDragOp] = useState<DragOp | null>(null);
+  const dragOpRef = useRef<DragOp | null>(null);
   const [undoHistory, setUndoHistory] = useState<AnnotateSnapshot[]>([]);
   const [redoHistory, setRedoHistory] = useState<AnnotateSnapshot[]>([]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const setActiveDragOp = (next: DragOp | null) => {
+    dragOpRef.current = next;
+    setDragOp(next);
+  };
 
   const redactions = page.redactions ?? [];
   const annotations = page.annotations ?? [];
@@ -157,10 +163,15 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
     }
     const pt = getNormPos(e);
     if (!pt) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/WebKit may reject pointer capture on synthetic pointers
+    }
     setSelectedAnnId(null);
     setSelectedRedactionId(null);
-    setDragOp({
+    setActiveDragOp({
       kind: 'draw-redact',
       startX: pt.x,
       startY: pt.y,
@@ -170,43 +181,48 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
   };
 
   const handleStagePointerMove = (e: React.PointerEvent) => {
-    if (!dragOp) return;
+    const currentOp = dragOpRef.current;
+    if (!currentOp) return;
     const pt = getNormPos(e);
     if (!pt) return;
 
-    if (dragOp.kind === 'draw-redact') {
-      setDragOp({ ...dragOp, curX: pt.x, curY: pt.y });
-    } else if (dragOp.kind === 'move-ann') {
-      const dx = pt.x - dragOp.startX;
-      const dy = pt.y - dragOp.startY;
+    if (currentOp.kind === 'draw-redact') {
+      setActiveDragOp({ ...currentOp, curX: pt.x, curY: pt.y });
+    } else if (currentOp.kind === 'move-ann') {
+      const dx = pt.x - currentOp.startX;
+      const dy = pt.y - currentOp.startY;
       const next = annotations.map((a) =>
-        a.id === dragOp.id
+        a.id === currentOp.id
           ? {
               ...a,
-              x: Math.max(0, Math.min(1 - a.width, dragOp.origX + dx)),
-              y: Math.max(0, Math.min(1 - a.height, dragOp.origY + dy)),
+              x: Math.max(0, Math.min(1 - a.width, currentOp.origX + dx)),
+              y: Math.max(0, Math.min(1 - a.height, currentOp.origY + dy)),
             }
           : a
       );
       void onUpdatePage(page.id, { annotations: next });
-    } else if (dragOp.kind === 'resize-ann') {
-      const dx = pt.x - dragOp.startX;
-      const aspect = dragOp.origW / Math.max(0.01, dragOp.origH);
-      const nextW = Math.max(0.06, Math.min(0.85, dragOp.origW + dx));
+    } else if (currentOp.kind === 'resize-ann') {
+      const dx = pt.x - currentOp.startX;
+      const aspect = currentOp.origW / Math.max(0.01, currentOp.origH);
+      const nextW = Math.max(0.06, Math.min(0.85, currentOp.origW + dx));
       const nextH = Math.max(0.03, Math.min(0.6, nextW / aspect));
       const next = annotations.map((a) =>
-        a.id === dragOp.id ? { ...a, width: nextW, height: nextH } : a
+        a.id === currentOp.id ? { ...a, width: nextW, height: nextH } : a
       );
       void onUpdatePage(page.id, { annotations: next });
     }
   };
 
-  const handleStagePointerUp = () => {
-    if (dragOp?.kind === 'draw-redact') {
-      const x = Math.min(dragOp.startX, dragOp.curX);
-      const y = Math.min(dragOp.startY, dragOp.curY);
-      const width = Math.abs(dragOp.curX - dragOp.startX);
-      const height = Math.abs(dragOp.curY - dragOp.startY);
+  const handleStagePointerUp = (e: React.PointerEvent) => {
+    const currentOp = dragOpRef.current;
+    if (currentOp?.kind === 'draw-redact') {
+      const endPt = getNormPos(e);
+      const endX = endPt ? endPt.x : currentOp.curX;
+      const endY = endPt ? endPt.y : currentOp.curY;
+      const x = Math.min(currentOp.startX, endX);
+      const y = Math.min(currentOp.startY, endY);
+      const width = Math.abs(endX - currentOp.startX);
+      const height = Math.abs(endY - currentOp.startY);
       if (width >= 0.015 && height >= 0.01) {
         const newRect: RedactionRect = {
           id: createId('red'),
@@ -221,7 +237,11 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
         commitAnnotateChange([...redactions, newRect], annotations);
       }
     }
-    setDragOp(null);
+    setActiveDragOp(null);
+  };
+
+  const handleStagePointerCancel = () => {
+    setActiveDragOp(null);
   };
 
   const handlePlaceSignature = (sig: SignatureAsset) => {
@@ -281,7 +301,7 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
             onPointerDown={handleStagePointerDown}
             onPointerMove={handleStagePointerMove}
             onPointerUp={handleStagePointerUp}
-            onPointerCancel={handleStagePointerUp}
+            onPointerCancel={handleStagePointerCancel}
             className={`relative inline-flex max-h-full max-w-full touch-none select-none ${
               tool === 'redact' ? 'cursor-crosshair' : 'cursor-default'
             }`}
@@ -290,7 +310,7 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
               blob={page.processedBlob}
               alt={`Biên tập trang ${pageNumber}`}
               draggable={false}
-              className="max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-170px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
+              className="pointer-events-none max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-170px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
             />
 
             {/* Rendered Redaction Boxes with ✓ Xong confirmation pill */}
@@ -379,8 +399,12 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                     if (!pt) return;
                     setTool('sign');
                     setSelectedAnnId(ann.id);
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    setDragOp({
+                    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/WebKit may reject pointer capture on synthetic pointers
+    }
+                    setActiveDragOp({
                       kind: 'move-ann',
                       id: ann.id,
                       startX: pt.x,
@@ -431,8 +455,12 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                           e.stopPropagation();
                           const pt = getNormPos(e);
                           if (!pt) return;
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          setDragOp({
+                          try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/WebKit may reject pointer capture on synthetic pointers
+    }
+                          setActiveDragOp({
                             kind: 'resize-ann',
                             id: ann.id,
                             startX: pt.x,
