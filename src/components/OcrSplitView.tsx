@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import type { OcrLanguage, OcrWord, ScannerPage } from '../types/scanner';
 import type { OcrStage } from '../types/workers';
+import { useVisualViewportOffset } from '../hooks/useVisualViewportOffset';
 import { suggestDocumentTitleFromOcr } from '../utils/autoName';
 import { BlobImage } from './BlobImage';
 
@@ -90,6 +91,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
   const [selectedEditorQuery, setSelectedEditorQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const [mobilePane, setMobilePane] = useState<'image' | 'text'>('text');
+  const { keyboardHeight, isKeyboardOpen } = useVisualViewportOffset();
 
   // Desktop Resizable Split-Pane state (percentage width of left image pane)
   const [splitPercent, setSplitPercent] = useState(50);
@@ -310,7 +312,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
             type="button"
             disabled={ocrRunning}
             onClick={() => void onRunPageOcr(page, language)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 transition"
+            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 rounded-xl md:rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 transition"
           >
             {ocrRunning ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -904,6 +906,25 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+      {/* Mobile Virtual Keyboard Bar: lifts Xong / Lưu right above on-screen keyboard */}
+      {isKeyboardOpen && (
+        <div
+          style={{ bottom: `${keyboardHeight}px` }}
+          className="md:hidden fixed inset-x-0 z-40 flex items-center justify-between border-t border-zinc-200 bg-white/95 px-4 py-2 backdrop-blur-md shadow-lg dark:border-zinc-800 dark:bg-zinc-900/95"
+        >
+          <span className="text-xs text-zinc-500 tabular-nums">
+            Đã tự lưu · {wordCount} từ
+          </span>
+          <button
+            type="button"
+            onClick={() => (document.activeElement as HTMLElement | null)?.blur?.()}
+            className="min-h-[40px] inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white"
+          >
+            <Check className="h-4 w-4" />
+            Xong / Lưu
+          </button>
         </div>
       )}
     </div>

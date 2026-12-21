@@ -57,6 +57,8 @@ async function verifyDistAndPwaAssets() {
     'dist/sw.js',
     'dist/manifest.webmanifest',
     'dist/fonts/Roboto-Regular.ttf',
+    'dist/models/doc-seg.onnx',
+    'dist/models/doc-seg.meta.json',
     'dist/models/docaligner-lcnet100.onnx',
     'dist/wasm/opencv.js',
     'dist/wasm/ort/ort-wasm-simd-threaded.mjs',
@@ -523,8 +525,35 @@ async function verifyStage2OnnxDocDetectorAndFallback(cv) {
     assert.ok(res !== null, 'OnnxDocDetector.detect returned null');
     const err = maxCornerDelta(res.corners, expectedNorm);
     assert.ok(err < 0.05, `OnnxDocDetector error too large: ${(err * 100).toFixed(2)}%`);
+
+    // 5. Real trained public/models/doc-seg.onnx + doc-seg.meta.json verification in ORT WASM!
+    const segModelPath = path.join(root, 'public/models/doc-seg.onnx');
+    const segMetaPath = path.join(root, 'public/models/doc-seg.meta.json');
+    assert.ok(fs.existsSync(segModelPath), 'Trained public/models/doc-seg.onnx missing');
+    assert.ok(fs.existsSync(segMetaPath), 'Metadata public/models/doc-seg.meta.json missing');
+    const segBytes = new Uint8Array(fs.readFileSync(segModelPath));
+    assert.ok(segBytes.byteLength <= 5 * 1024 * 1024, `doc-seg.onnx exceeds 5 MB: ${segBytes.byteLength}`);
+    assert.equal(OnnxDocDetector.isOnnxModelBytes(segBytes), true);
+    const segMeta = JSON.parse(fs.readFileSync(segMetaPath, 'utf8'));
+    assert.ok(segMeta.miou >= 0.92, `doc-seg.meta.json mIoU < 0.92: ${segMeta.miou}`);
+    assert.ok(segMeta.maxAbsDiff < 1e-2, `doc-seg.meta.json maxAbsDiff >= 1e-2: ${segMeta.maxAbsDiff}`);
+
+    const segDet = new OnnxDocDetector(cv);
+    const segKind = await segDet.loadFromBytes(
+      segBytes,
+      { id: 'doc-seg', url: segModelPath, configUrl: segMetaPath, label: 'MobileNetV3-UNet (doc-seg.onnx)' },
+      segMeta
+    );
+    assert.equal(segKind, 'segmentation', 'doc-seg.onnx must be auto-detected as segmentation');
+    const segRes = await segDet.detect(mat);
+    assert.ok(segRes !== null, 'Trained doc-seg.onnx returned null on test skewed document');
+    assert.equal(segRes.kind, 'segmentation');
+    const segErr = maxCornerDelta(segRes.corners, expectedNorm);
+    assert.ok(segErr < 0.05, `Trained doc-seg.onnx corner error too high: ${(segErr * 100).toFixed(2)}%`);
+    await segDet.release();
+
     console.log(
-      `  PASS: OnnxDocDetector (256x256, kind=${res.kind}) inferred in ${res.inferMs}ms, max error ${(err * 100).toFixed(2)}%, HTML/404 fallback verified.`
+      `  PASS: doc-seg.onnx (${(segBytes.byteLength / (1024 * 1024)).toFixed(2)}MB, mIoU=${segMeta.miou}, ORT-WASM ${segRes.inferMs}ms, err ${(segErr * 100).toFixed(2)}%) & DocAligner (${res.inferMs}ms, err ${(err * 100).toFixed(2)}%) verified.`
     );
   } finally {
     mat.delete();

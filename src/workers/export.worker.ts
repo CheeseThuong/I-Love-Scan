@@ -209,7 +209,7 @@ async function renderFlattenedPage(params: {
       (mimeType === 'image/png' && !page.processedBlob.type.includes('png')) ||
       (mimeType === 'image/jpeg' && !page.processedBlob.type.includes('jpeg'));
 
-    if (!needsReencode) {
+    if (!needsReencode || typeof OffscreenCanvas === 'undefined') {
       const bytes = new Uint8Array(await page.processedBlob.arrayBuffer());
       return {
         bytes,

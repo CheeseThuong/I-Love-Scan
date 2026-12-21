@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
+  Check,
   CheckCircle2,
   Cpu,
   Database,
@@ -15,8 +16,8 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
+import { MobileBottomSheet } from './MobileBottomSheet';
 import type { ProcessedOutputFormat } from '../types/scanner';
 import { getDeviceProfile } from '../core/deviceProfile';
 import {
@@ -195,53 +196,50 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       : null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/60 backdrop-blur-xs p-4"
-      onClick={onClose}
-    >
-      <div
-        className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-400">
-              <HardDrive className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                Quản lý dung lượng Offline & Sao lưu
-              </h2>
-              <p className="text-[11px] text-zinc-500">
-                100% lưu trữ cục bộ bằng IndexedDB Blob & Cache Storage (không Base64, không máy chủ)
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={loading || Boolean(busyLabel)}
-              onClick={() => void refreshReport()}
-              className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              title="Làm mới số liệu"
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              aria-label="Đóng"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+    <MobileBottomSheet
+      open
+      title="Quản lý dung lượng Offline & Chẩn đoán"
+      subtitle="100% lưu trữ cục bộ bằng IndexedDB Blob & Cache Storage (không Base64, không máy chủ)"
+      icon={
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600/10 text-indigo-600 dark:bg-indigo-500/20 dark:text-indigo-400">
+          <HardDrive className="h-4 w-4" />
         </div>
-
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+      }
+      headerExtra={
+        <button
+          type="button"
+          disabled={loading || Boolean(busyLabel)}
+          onClick={() => void refreshReport()}
+          className="flex h-11 w-11 items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          title="Làm mới số liệu"
+        >
+          <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+        </button>
+      }
+      footer={
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={Boolean(busyLabel)}
+            onClick={() => void handleReleaseTempRam()}
+            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <MemoryStick className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Dọn RAM</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-700 transition"
+          >
+            <Check className="h-4 w-4" />
+            <span>Hoàn thành</span>
+          </button>
+        </div>
+      }
+      onClose={onClose}
+    >
+      <div className="space-y-5">
           {/* Busy Progress Banner */}
           {busyLabel && (
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 space-y-2 dark:border-indigo-500/30 dark:bg-indigo-950/40">
@@ -595,9 +593,8 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
               </>
             )
           )}
-        </div>
       </div>
-    </div>
+    </MobileBottomSheet>
   );
 };
 

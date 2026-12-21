@@ -144,6 +144,7 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cropInitialMode, setCropInitialMode] = useState<'enhance' | 'crop'>('enhance');
   const [signatureModalOpen, setSignatureModalOpen] = useState(false);
   const [storageModalOpen, setStorageModalOpen] = useState(false);
 
@@ -557,7 +558,10 @@ export function App() {
   );
 
   const handleCameraComplete = useCallback(
-    async (capturedItems: CapturedCameraItem[]) => {
+    async (
+      capturedItems: CapturedCameraItem[],
+      options?: { openCropEditor?: boolean }
+    ) => {
       setCameraOpen(false);
       if (capturedItems.length === 0) return;
 
@@ -619,7 +623,12 @@ export function App() {
         toast.success(`Đã lưu ${precomposedCount} trang ghép 2 mặt CCCD.`);
       }
 
-      setActiveTab('grid');
+      if (options?.openCropEditor) {
+        setCropInitialMode('crop');
+        setActiveTab('crop');
+      } else {
+        setActiveTab('grid');
+      }
     },
     [ensureActiveDocument, ingestBlobs]
   );
@@ -870,6 +879,56 @@ export function App() {
         toast.success(`Đã áp bộ lọc cho ${targets.length} trang.`);
       } catch (err) {
         toast.error(`Lỗi áp bộ lọc: ${err instanceof Error ? err.message : ''}`);
+      } finally {
+        setProgressHud(null);
+      }
+    },
+    [activePages, pushUndo]
+  );
+
+  const handleApplyToneAndFilterToAllPages = useCallback(
+    async (settings: {
+      filter: FilterMode;
+      brightness: number;
+      contrast: number;
+      antiGlare: number;
+    }) => {
+      if (activePages.length === 0) return;
+      pushUndo({ kind: 'update-pages', previousSnapshots: activePages });
+
+      try {
+        for (let i = 0; i < activePages.length; i++) {
+          const page = activePages[i];
+          setProgressHud({
+            title: `Áp dụng cho tất cả (${i + 1} / ${activePages.length})`,
+            detail: 'Đang đồng bộ bộ lọc & ánh sáng trong OpenCV Worker...',
+            progress: (i + 0.5) / activePages.length,
+          });
+          const result = await visionClient.warpAndEnhance({
+            originalBlob: page.originalBlob,
+            corners: page.corners,
+            autoRectify: page.autoRectify ?? true,
+            filter: settings.filter,
+            brightness: settings.brightness,
+            contrast: settings.contrast,
+            antiGlare: settings.antiGlare,
+            rotation: page.rotation,
+          });
+          await updatePage(page.id, {
+            filter: settings.filter,
+            brightness: settings.brightness,
+            contrast: settings.contrast,
+            antiGlare: settings.antiGlare,
+            processedBlob: result.processedBlob,
+            thumbnailBlob: result.thumbnailBlob,
+            width: result.width,
+            height: result.height,
+            rectification: result.rectification,
+          });
+        }
+        toast.success(`Đã áp dụng thiết lập cho toàn bộ ${activePages.length} trang.`);
+      } catch (err) {
+        toast.error(`Lỗi áp dụng hàng loạt: ${err instanceof Error ? err.message : ''}`);
       } finally {
         setProgressHud(null);
       }
@@ -1552,9 +1611,9 @@ export function App() {
 
   return (
     <div className="flex h-[100dvh] min-h-[100dvh] w-full overflow-hidden bg-white text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      {/* Sonner Toast Container (Theme-Aware Light/Dark + Undo Action) */}
+      {/* Sonner Toast Container (Top-Center so it never obscures Mobile Bottom Navigation) */}
       <Toaster
-        position="bottom-right"
+        position="top-center"
         theme={resolvedTheme}
         toastOptions={{
           className: 'font-sans text-xs',
@@ -1589,10 +1648,10 @@ export function App() {
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
-              className="md:hidden flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+              className="md:hidden flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-zinc-200 text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
               aria-label="Mở thư viện tài liệu"
             >
-              <Menu className="h-4 w-4" />
+              <Menu className="h-5 w-5" />
             </button>
 
             {sidebarCollapsed && (
@@ -1734,7 +1793,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setStorageModalOpen(true)}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
+              className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-xl md:rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
               title="Cài đặt & Quản lý dung lượng Offline"
               aria-label="Quản lý dung lượng Offline"
             >
@@ -1744,7 +1803,7 @@ export function App() {
             <button
               type="button"
               onClick={toggleTheme}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
+              className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-xl md:rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100 transition"
               title={
                 resolvedTheme === 'dark'
                   ? 'Chuyển sang Giao diện Sáng (Light Mode)'
@@ -1759,13 +1818,25 @@ export function App() {
               )}
             </button>
 
+            {activePages.length > 0 && activeTab === 'grid' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('export')}
+                className="md:hidden inline-flex h-11 items-center gap-1 rounded-xl bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 transition"
+                title="Hoàn thành & Xuất nhanh PDF"
+              >
+                <Check className="h-4 w-4" />
+                <span>Xuất</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
+              className="hidden sm:inline-flex h-11 md:h-8 items-center gap-1.5 rounded-xl md:rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
             >
               <FileUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span className="hidden sm:inline">Nhập</span>
+              <span>Nhập</span>
             </button>
 
             <button
@@ -1794,6 +1865,7 @@ export function App() {
               onOpenQuickLook={(id) => setQuickLookPageId(id)}
               onOpenCropEditor={(id) => {
                 setPrimaryPageId(id);
+                setCropInitialMode('enhance');
                 setActiveTab('crop');
               }}
               onOpenAnnotateStudio={(id) => {
@@ -1827,7 +1899,17 @@ export function App() {
                   pageNumber={primaryPageIndex + 1}
                   totalPages={activePages.length}
                   useOnnx={useOnnx}
+                  initialMode={cropInitialMode}
                   onSavePage={handleSavePageWithUndo}
+                  onApplyToAllPages={handleApplyToneAndFilterToAllPages}
+                  onDone={() => {
+                    setCropInitialMode('enhance');
+                    setActiveTab('grid');
+                  }}
+                  onCancel={() => {
+                    setCropInitialMode('enhance');
+                    setActiveTab('grid');
+                  }}
                   onNavigatePage={handleNavigatePage}
                 />
               </Suspense>
@@ -1852,6 +1934,10 @@ export function App() {
                   onDeleteSignature={async (sigId) => {
                     await deleteSignatureAsset(sigId);
                     toast('Đã xóa chữ ký khỏi kho.');
+                  }}
+                  onDone={() => {
+                    toast.success('Đã lưu che mờ & chữ ký vào trang.');
+                    setActiveTab('grid');
                   }}
                   onNavigatePage={handleNavigatePage}
                 />
@@ -1951,77 +2037,66 @@ export function App() {
           )}
         </main>
 
-        {/* Mobile Sticky Bottom Navigation (< 768px: 4 tabs + center Camera FAB) */}
-        <nav className="md:hidden pb-safe border-t border-zinc-200 bg-white/95 backdrop-blur-md px-2 pt-1.5 dark:border-zinc-800 dark:bg-zinc-950/95">
-          <div className="grid grid-cols-5 items-end">
-            <button
-              type="button"
-              onClick={() => setActiveTab('grid')}
-              className={`flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium tabular-nums ${
-                activeTab === 'grid'
-                  ? 'text-indigo-600 dark:text-indigo-400'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <FolderOpen className="h-5 w-5" />
-              <span>Trang ({activePages.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('crop')}
-              className={`flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium ${
-                activeTab === 'crop'
-                  ? 'text-indigo-600 dark:text-indigo-400'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <Crop className="h-5 w-5" />
-              <span>Chỉnh sửa</span>
-            </button>
-
-            {/* Primary Camera FAB (Solid Indigo-600, Zero Gaudy Gradients) */}
-            <div className="flex flex-col items-center -mt-4">
+        {/* Mobile Sticky Bottom Navigation (< 768px: 4 clean items — Thư viện, Camera, PDF Studio, OCR) */}
+        {activeTab !== 'crop' && (
+          <nav className="md:hidden pb-safe border-t border-zinc-200 bg-white/95 backdrop-blur-md px-2 pt-1.5 dark:border-zinc-800 dark:bg-zinc-950/95">
+            <div className="grid grid-cols-4 items-end">
               <button
                 type="button"
-                onClick={() => setCameraOpen(true)}
-                className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md ring-4 ring-white active:scale-95 hover:bg-indigo-700 transition dark:ring-zinc-950"
-                aria-label="Mở Camera AI"
+                onClick={() => setActiveTab('grid')}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium tabular-nums ${
+                  activeTab === 'grid'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
               >
-                <Camera className="h-5 w-5" />
+                <FolderOpen className="h-5 w-5" />
+                <span>Thư viện ({activePages.length})</span>
               </button>
-              <span className="mt-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
-                Chụp
-              </span>
+
+              {/* Prominent Center Camera CTA */}
+              <div className="flex flex-col items-center -mt-3">
+                <button
+                  type="button"
+                  onClick={() => setCameraOpen(true)}
+                  className="flex h-13 w-13 min-h-[52px] min-w-[52px] items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-md ring-4 ring-white active:scale-95 hover:bg-indigo-700 transition dark:ring-zinc-950"
+                  aria-label="Mở Camera AI"
+                >
+                  <Camera className="h-5 w-5" />
+                </button>
+                <span className="mt-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                  Camera
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('export')}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium ${
+                  activeTab === 'export'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                <FileDown className="h-5 w-5" />
+                <span>PDF Studio</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('ocr')}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium ${
+                  activeTab === 'ocr'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              >
+                <ScanText className="h-5 w-5" />
+                <span>OCR</span>
+              </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('ocr')}
-              className={`flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium ${
-                activeTab === 'ocr'
-                  ? 'text-indigo-600 dark:text-indigo-400'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <ScanText className="h-5 w-5" />
-              <span>OCR</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab('export')}
-              className={`flex flex-col items-center gap-0.5 py-1 text-[10px] font-medium ${
-                activeTab === 'export'
-                  ? 'text-indigo-600 dark:text-indigo-400'
-                  : 'text-zinc-500 dark:text-zinc-400'
-              }`}
-            >
-              <FileDown className="h-5 w-5" />
-              <span>Xuất tệp</span>
-            </button>
-          </div>
-        </nav>
+          </nav>
+        )}
       </div>
 
       {/* Multi-File Input (Images + PDFs) */}
@@ -2042,7 +2117,7 @@ export function App() {
         <Suspense fallback={<LazyModalFallback />}>
           <CameraScanner
             useOnnx={useOnnx}
-            onComplete={(items) => void handleCameraComplete(items)}
+            onComplete={(items, opts) => void handleCameraComplete(items, opts)}
             onClose={() => setCameraOpen(false)}
           />
         </Suspense>

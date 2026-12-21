@@ -5,10 +5,10 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Contrast,
   Crop,
   Eye,
+  Layers,
   Loader2,
   Maximize2,
   RefreshCw,
@@ -19,6 +19,7 @@ import {
   Sparkles,
   Sun,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -81,9 +82,20 @@ interface CropEnhanceEditorProps {
   pageNumber: number;
   totalPages: number;
   useOnnx: boolean;
+  initialMode?: 'enhance' | 'crop';
   onSavePage: (pageId: string, changes: Partial<ScannerPage>) => Promise<void>;
+  onApplyToAllPages?: (settings: {
+    filter: FilterMode;
+    brightness: number;
+    contrast: number;
+    antiGlare: number;
+  }) => Promise<void>;
+  onDone?: () => void;
+  onCancel?: () => void;
   onNavigatePage: (delta: number) => void;
 }
+
+type MobileEditorTab = 'crop' | 'filter' | 'adjust' | 'rotate';
 
 type DragTarget =
   | { kind: 'corner'; index: number }
@@ -125,10 +137,35 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   pageNumber,
   totalPages,
   useOnnx,
+  initialMode = 'enhance',
   onSavePage,
+  onApplyToAllPages,
+  onDone,
+  onCancel,
   onNavigatePage,
 }) => {
-  const [mode, setMode] = useState<'enhance' | 'crop'>('enhance');
+  const [mode, setMode] = useState<'enhance' | 'crop'>(initialMode);
+  const [mobileTab, setMobileTab] = useState<MobileEditorTab>(
+    initialMode === 'crop' ? 'crop' : 'filter'
+  );
+  const [mobileTrayOpen, setMobileTrayOpen] = useState(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [applyingAll, setApplyingAll] = useState(false);
+  const initialSnapshotRef = useRef<Partial<ScannerPage>>({
+    corners: page.corners,
+    autoRectify: page.autoRectify ?? true,
+    rectification: page.rectification,
+    filter: page.filter,
+    brightness: page.brightness,
+    contrast: page.contrast,
+    antiGlare: page.antiGlare ?? 50,
+    rotation: page.rotation,
+    processedBlob: page.processedBlob,
+    thumbnailBlob: page.thumbnailBlob,
+    width: page.width,
+    height: page.height,
+  });
   const [corners, setCorners] = useState<QuadPoints>(page.corners);
   const [autoRectify, setAutoRectify] = useState<boolean>(page.autoRectify ?? true);
   const [rectification, setRectification] = useState<RectificationReport | undefined>(
@@ -154,7 +191,6 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   const [showOriginalCompare, setShowOriginalCompare] = useState(false);
   const [dragTarget, setDragTarget] = useState<DragTarget | null>(null);
   const [loupePoint, setLoupePoint] = useState<Point2D | null>(null);
-  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   // Instant optimistic preview Blob rendered BEFORE IndexedDB write finishes
   const [livePreviewBlob, setLivePreviewBlob] = useState<Blob | null>(null);
@@ -193,9 +229,27 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
     setZoom(1);
     setErrorMsg(null);
     setShowOriginalCompare(false);
+    setDragTarget(null);
+    setLoupePoint(null);
     setLivePreviewBlob(null);
     setLiveDimensions({ w: page.width, h: page.height });
     setIsDraggingTone(false);
+    setIsDirty(false);
+    setConfirmCancelOpen(false);
+    initialSnapshotRef.current = {
+      corners: page.corners,
+      autoRectify: page.autoRectify ?? true,
+      rectification: page.rectification,
+      filter: page.filter,
+      brightness: page.brightness,
+      contrast: page.contrast,
+      antiGlare: page.antiGlare ?? 50,
+      rotation: page.rotation,
+      processedBlob: page.processedBlob,
+      thumbnailBlob: page.thumbnailBlob,
+      width: page.width,
+      height: page.height,
+    };
     committedToneRef.current = {
       brightness: page.brightness,
       contrast: page.contrast,
@@ -311,6 +365,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         setProcessMs(result.durationMs);
         setRectification(result.rectification);
         setIsProcessing(false);
+        setIsDirty(true);
 
         void onSavePage(page.id, {
           corners: nextCorners,
@@ -543,9 +598,57 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   const handlePointerUp = () => {
     if (dragTarget) {
       triggerHaptic(10);
+      setIsDirty(true);
     }
     setDragTarget(null);
     setLoupePoint(null);
+  };
+
+  const handleDoneClick = async () => {
+    triggerHaptic(10);
+    debouncedToneApply.cancel();
+    if (mode === 'crop') {
+      await applyWarpAndEnhance();
+      setMode('enhance');
+    } else {
+      const committed = committedToneRef.current;
+      if (
+        committed.brightness !== brightness ||
+        committed.contrast !== contrast ||
+        committed.antiGlare !== antiGlare
+      ) {
+        await applyWarpAndEnhance({ brightness, contrast, antiGlare });
+      }
+    }
+    setIsDirty(false);
+    onDone?.();
+  };
+
+  const handleCancelClick = () => {
+    if (isDirty) {
+      setConfirmCancelOpen(true);
+    } else {
+      onCancel?.();
+    }
+  };
+
+  const handleConfirmDiscard = async () => {
+    setConfirmCancelOpen(false);
+    debouncedToneApply.cancel();
+    await onSavePage(page.id, initialSnapshotRef.current);
+    setIsDirty(false);
+    onCancel?.();
+  };
+
+  const handleApplyCurrentToAll = async () => {
+    if (!onApplyToAllPages || totalPages <= 1) return;
+    setApplyingAll(true);
+    try {
+      await onApplyToAllPages({ filter, brightness, contrast, antiGlare });
+      triggerHaptic(12);
+    } finally {
+      setApplyingAll(false);
+    }
   };
 
   const handleRotate = (delta: 90 | -90) => {
@@ -909,7 +1012,57 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
   );
 
   return (
-    <div className="relative flex h-full flex-col lg:flex-row overflow-hidden">
+    <div className="relative flex h-full flex-col overflow-hidden">
+      {/* Sticky Top Confirmation Bar (Hủy | Trang X / Y | Xong) */}
+      <div className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-zinc-200 bg-white/95 px-3 py-1.5 backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-950/95">
+        <button
+          type="button"
+          onClick={handleCancelClick}
+          className="inline-flex min-h-[44px] min-w-[56px] md:min-h-[34px] items-center justify-center rounded-xl px-3 text-xs font-semibold text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 transition"
+        >
+          Hủy
+        </button>
+
+        <div className="flex items-center gap-1 text-xs font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+          {totalPages > 1 && (
+            <button
+              type="button"
+              disabled={pageNumber <= 1}
+              onClick={() => onNavigatePage(-1)}
+              className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-xl text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              aria-label="Trang trước"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          )}
+          <span className="px-1">
+            Trang {pageNumber} / {totalPages}
+          </span>
+          {totalPages > 1 && (
+            <button
+              type="button"
+              disabled={pageNumber >= totalPages}
+              onClick={() => onNavigatePage(1)}
+              className="flex h-11 w-11 md:h-8 md:w-8 items-center justify-center rounded-xl text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              aria-label="Trang sau"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={isProcessing}
+          onClick={() => void handleDoneClick()}
+          className="inline-flex min-h-[44px] min-w-[72px] md:min-h-[34px] items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 shadow-xs transition"
+        >
+          <Check className="h-4 w-4" />
+          <span>Xong</span>
+        </button>
+      </div>
+
+      <div className="relative flex flex-1 flex-col lg:flex-row overflow-hidden">
       {/* Full-Bleed Dot-Grid Document Canvas */}
       <div className="canvas-dot-grid relative flex flex-1 flex-col overflow-hidden">
         {/* Main Interactive Viewport */}
@@ -1110,8 +1263,8 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
           )}
         </div>
 
-        {/* Floating Glass Pill Toolbar over Canvas */}
-        <div className="pointer-events-none absolute bottom-4 lg:bottom-5 inset-x-3 z-20 flex justify-center">
+        {/* Desktop Floating Glass Pill Toolbar over Canvas */}
+        <div className="hidden lg:flex pointer-events-none absolute bottom-5 inset-x-3 z-20 justify-center">
           <div className="studio-glass pointer-events-auto flex flex-wrap items-center justify-center gap-1 p-1.5 text-xs">
             {/* Mode Switch */}
             <div className="flex items-center gap-0.5 rounded-xl bg-zinc-100/90 p-0.5 dark:bg-zinc-800/80">
@@ -1301,20 +1454,7 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
               </>
             )}
 
-            {/* Mobile Bottom Sheet Toggle */}
-            <button
-              type="button"
-              onClick={() => setMobileSheetOpen((v) => !v)}
-              className="lg:hidden ml-0.5 inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-2.5 py-1.5 font-medium text-white"
-            >
-              <Sliders className="h-3.5 w-3.5" />
-              <span>Lọc</span>
-              {mobileSheetOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronUp className="h-3.5 w-3.5" />
-              )}
-            </button>
+            {/* Desktop only toolbar tail */}
           </div>
         </div>
 
@@ -1330,21 +1470,327 @@ export const CropEnhanceEditor: React.FC<CropEnhanceEditorProps> = ({
         {renderInspectorControls()}
       </aside>
 
-      {/* Mobile Collapsible Bottom Sheet Inspector (Thumb-Friendly) */}
-      {mobileSheetOpen && (
-        <div className="lg:hidden fixed inset-x-0 bottom-[62px] z-30 flex flex-col max-h-[62dvh] rounded-t-2xl border-t border-zinc-200 bg-white/95 backdrop-blur-md shadow-2xl dark:border-zinc-800 dark:bg-zinc-950/95 pb-safe">
-          <button
-            type="button"
-            onClick={() => setMobileSheetOpen(false)}
-            className="flex flex-col items-center py-2.5 border-b border-zinc-100 dark:border-zinc-800/80"
-            aria-label="Thu gọn bảng công cụ"
-          >
-            <span className="h-1 w-10 rounded-full bg-zinc-300 dark:bg-zinc-700" />
-            <span className="mt-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              Bộ lọc & Tinh chỉnh
+      {/* Mobile Docked Tool Tray (Bộ lọc / Tinh chỉnh / Xoay / 4 Góc actions) */}
+      {mobileTrayOpen && (
+        <div className="lg:hidden shrink-0 max-h-[42dvh] overflow-y-auto overscroll-contain border-t border-zinc-200 bg-white/95 px-4 py-3 backdrop-blur-md shadow-xl dark:border-zinc-800 dark:bg-zinc-950/95 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              {mobileTab === 'filter'
+                ? 'Chọn bộ lọc tài liệu'
+                : mobileTab === 'adjust'
+                  ? 'Tinh chỉnh Ánh sáng & Khử chói'
+                  : mobileTab === 'rotate'
+                    ? 'Xoay & Căn phẳng trang'
+                    : 'Công cụ cắt 4 góc'}
             </span>
-          </button>
-          <div className="overflow-y-auto p-4">{renderInspectorControls()}</div>
+            <button
+              type="button"
+              onClick={() => setMobileTrayOpen(false)}
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              aria-label="Thu gọn khay công cụ"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </button>
+          </div>
+
+          {mobileTab === 'crop' && (
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={isDetecting || isProcessing}
+                onClick={() => void handleAutoDetect()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2 text-xs font-medium text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                Tự dò
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleResetFullFrame();
+                  setMode('crop');
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2 text-xs font-medium text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                Toàn khung
+              </button>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={async () => {
+                  setMode('enhance');
+                  setMobileTrayOpen(false);
+                  await applyWarpAndEnhance();
+                }}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl bg-indigo-600 px-2 text-xs font-semibold text-white"
+              >
+                <Check className="h-4 w-4" />
+                Áp dụng
+              </button>
+            </div>
+          )}
+
+          {mobileTab === 'filter' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                {FILTERS.map((item) => {
+                  const active = filter === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => handleSelectFilter(item.id)}
+                      className={`min-h-[44px] flex items-center justify-between rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
+                        active
+                          ? 'border-indigo-600 bg-indigo-600/10 text-indigo-700 dark:text-indigo-200'
+                          : 'border-zinc-200 bg-white text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300'
+                      }`}
+                    >
+                      <span className="truncate">{FILTER_SHORT_NAME[item.id]}</span>
+                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-indigo-600" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleSelectFilter('auto-pro')}
+                  className="min-h-[44px] rounded-xl border border-zinc-200 px-3 text-xs font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300"
+                >
+                  Đặt lại
+                </button>
+                {onApplyToAllPages && totalPages > 1 && (
+                  <button
+                    type="button"
+                    disabled={applyingAll || isProcessing}
+                    onClick={() => void handleApplyCurrentToAll()}
+                    className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    {applyingAll ? 'Đang áp dụng...' : `Áp dụng cho tất cả (${totalPages})`}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {mobileTab === 'adjust' && (
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs tabular-nums">
+                  <span>Độ sáng</span>
+                  <span className="font-mono">{brightness > 0 ? `+${brightness}` : brightness}</span>
+                </div>
+                <input
+                  type="range"
+                  min={-50}
+                  max={50}
+                  value={brightness}
+                  onPointerDown={() => setIsDraggingTone(true)}
+                  onPointerUp={() => commitToneOnRelease()}
+                  onPointerCancel={() => commitToneOnRelease()}
+                  onTouchEnd={() => commitToneOnRelease()}
+                  onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+                  className="w-full h-8 accent-indigo-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs tabular-nums">
+                  <span>Tương phản</span>
+                  <span className="font-mono">{contrast > 0 ? `+${contrast}` : contrast}</span>
+                </div>
+                <input
+                  type="range"
+                  min={-50}
+                  max={50}
+                  value={contrast}
+                  onPointerDown={() => setIsDraggingTone(true)}
+                  onPointerUp={() => commitToneOnRelease()}
+                  onPointerCancel={() => commitToneOnRelease()}
+                  onTouchEnd={() => commitToneOnRelease()}
+                  onChange={(e) => handleContrastChange(Number(e.target.value))}
+                  className="w-full h-8 accent-indigo-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex justify-between text-xs tabular-nums">
+                  <span>Khử chói (Anti-Glare)</span>
+                  <span className="font-mono">{antiGlare}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={antiGlare}
+                  onPointerDown={() => setIsDraggingTone(true)}
+                  onPointerUp={() => commitToneOnRelease()}
+                  onPointerCancel={() => commitToneOnRelease()}
+                  onTouchEnd={() => commitToneOnRelease()}
+                  onChange={(e) => handleAntiGlareChange(Number(e.target.value))}
+                  className="w-full h-8 accent-indigo-600"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    debouncedToneApply.cancel();
+                    setBrightness(0);
+                    setContrast(0);
+                    setAntiGlare(50);
+                    void applyWarpAndEnhance({ brightness: 0, contrast: 0, antiGlare: 50 });
+                  }}
+                  className="min-h-[44px] rounded-xl border border-zinc-200 px-3 text-xs font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300"
+                >
+                  Đặt lại
+                </button>
+                {onApplyToAllPages && totalPages > 1 && (
+                  <button
+                    type="button"
+                    disabled={applyingAll || isProcessing}
+                    onClick={() => void handleApplyCurrentToAll()}
+                    className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    {applyingAll ? 'Đang áp dụng...' : `Áp dụng cho tất cả (${totalPages})`}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {mobileTab === 'rotate' && (
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => handleRotate(-90)}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 text-xs font-semibold text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Trái 90°
+              </button>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => handleRotate(90)}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 text-xs font-semibold text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <RotateCw className="h-4 w-4" />
+                Phải 90°
+              </button>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={handleToggleAutoRectify}
+                className={`min-h-[44px] inline-flex items-center justify-center gap-1 rounded-xl border text-xs font-semibold ${
+                  autoRectify
+                    ? 'border-indigo-600 bg-indigo-600/10 text-indigo-700 dark:text-indigo-300'
+                    : 'border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {autoRectify ? 'Phẳng: Bật' : 'Phẳng: Tắt'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Mobile 4-Tab Editor Bottom Bar: 4 Góc | Bộ lọc | Tinh chỉnh | Xoay (>= 44px touch targets) */}
+      <div className="lg:hidden shrink-0 border-t border-zinc-200 bg-white/95 px-2 py-1.5 pb-safe dark:border-zinc-800 dark:bg-zinc-950/95">
+        <div className="grid grid-cols-4 gap-1">
+          {[
+            { id: 'crop' as const, label: '4 Góc', icon: Crop },
+            { id: 'filter' as const, label: 'Bộ lọc', icon: Wand2 },
+            { id: 'adjust' as const, label: 'Tinh chỉnh', icon: Sliders },
+            { id: 'rotate' as const, label: 'Xoay', icon: RotateCw },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active =
+              item.id === 'crop'
+                ? mode === 'crop'
+                : mobileTrayOpen && mobileTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setMobileTab(item.id);
+                  if (item.id === 'crop') {
+                    setMode('crop');
+                    setMobileTrayOpen(true);
+                  } else {
+                    setMode('enhance');
+                    setMobileTrayOpen((prev) => (mobileTab === item.id ? !prev : true));
+                  }
+                }}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold transition ${
+                  active
+                    ? 'bg-indigo-600/10 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300'
+                    : 'text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      </div>
+
+      {/* Dirty Unsaved Changes Confirmation Dialog */}
+      {confirmCancelOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/60 backdrop-blur-xs p-4"
+          onClick={() => setConfirmCancelOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xl space-y-4 dark:border-zinc-800 dark:bg-zinc-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Hủy các chỉnh sửa trên trang này?
+                </h3>
+                <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                  Mọi thay đổi 4 góc, bộ lọc hoặc độ sáng vừa chỉnh sẽ được hoàn tác về trạng thái trước đó.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmCancelOpen(false)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmCancelOpen(false)}
+                className="min-h-[44px] rounded-xl border border-zinc-200 px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200"
+              >
+                Tiếp tục sửa
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDiscard()}
+                className="min-h-[44px] rounded-xl bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700"
+              >
+                Bỏ thay đổi
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

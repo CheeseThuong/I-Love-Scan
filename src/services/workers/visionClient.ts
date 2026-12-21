@@ -19,6 +19,7 @@ import type {
   WarpAndEnhanceOutput,
   WarpAndEnhanceWire,
 } from '../../types/workers';
+import { releaseCanvas } from '../../utils/canvasMemory';
 import { TaskQueue } from '../../utils/serialQueue';
 
 export const OUTPUT_FORMAT_STORAGE_KEY = 'ils_output_format_v4';
@@ -53,7 +54,44 @@ interface PendingCall<T> {
   reject: (reason: Error) => void;
 }
 
+function supportsWorkerOffscreenCanvas(): boolean {
+  return (
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof OffscreenCanvas.prototype?.convertToBlob === 'function'
+  );
+}
+
+async function decodeBlobToRawRgba(blob: Blob): Promise<TransferableImage> {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement('canvas');
+  try {
+    const srcLong = Math.max(bitmap.width, bitmap.height);
+    const scale = srcLong > 3200 ? 3200 / srcLong : 1;
+    const w = Math.max(16, Math.round(bitmap.width * scale));
+    const h = Math.max(16, Math.round(bitmap.height * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D context không khả dụng.');
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const rgbaCopy = new Uint8ClampedArray(imgData.data);
+    return {
+      buffer: rgbaCopy.buffer,
+      mimeType: 'raw/rgba',
+      rawWidth: w,
+      rawHeight: h,
+    };
+  } finally {
+    bitmap.close();
+    releaseCanvas(canvas);
+  }
+}
+
 async function blobToTransferable(blob: Blob): Promise<TransferableImage> {
+  if (!supportsWorkerOffscreenCanvas() && typeof document !== 'undefined') {
+    return decodeBlobToRawRgba(blob);
+  }
   const buffer = await blob.arrayBuffer();
   return {
     buffer,
@@ -61,7 +99,31 @@ async function blobToTransferable(blob: Blob): Promise<TransferableImage> {
   };
 }
 
-function transferableToBlob(image: TransferableImage): Blob {
+async function transferableToBlob(image: TransferableImage): Promise<Blob> {
+  if (image.mimeType === 'raw/rgba' && image.rawWidth && image.rawHeight && typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    try {
+      canvas.width = image.rawWidth;
+      canvas.height = image.rawHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context không khả dụng.');
+      const pixels = new Uint8ClampedArray(image.buffer);
+      ctx.putImageData(new ImageData(pixels, image.rawWidth, image.rawHeight), 0, 0);
+      const targetMime = image.encodeFormat === 'webp' ? 'image/webp' : 'image/jpeg';
+      const targetQ = image.encodeQuality ?? 0.94;
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), targetMime, targetQ)
+      );
+      if (blob) return blob;
+      const fallback = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
+      );
+      if (fallback) return fallback;
+      throw new Error('Không thể mã hóa Blob từ Canvas.');
+    } finally {
+      releaseCanvas(canvas);
+    }
+  }
   return new Blob([image.buffer], { type: image.mimeType || 'image/jpeg' });
 }
 
@@ -172,10 +234,15 @@ class VisionWorkerClient {
         [image.buffer]
       );
 
+      const [processedBlob, thumbnailBlob] = await Promise.all([
+        transferableToBlob(wire.processedImage),
+        transferableToBlob(wire.thumbnailImage),
+      ]);
+
       return {
         originalBlob: params.blob,
-        processedBlob: transferableToBlob(wire.processedImage),
-        thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+        processedBlob,
+        thumbnailBlob,
         originalWidth: wire.originalWidth,
         originalHeight: wire.originalHeight,
         width: wire.width,
@@ -255,9 +322,14 @@ class VisionWorkerClient {
         [originalImage.buffer]
       );
 
+      const [processedBlob, thumbnailBlob] = await Promise.all([
+        transferableToBlob(wire.processedImage),
+        transferableToBlob(wire.thumbnailImage),
+      ]);
+
       return {
-        processedBlob: transferableToBlob(wire.processedImage),
-        thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+        processedBlob,
+        thumbnailBlob,
         width: wire.width,
         height: wire.height,
         durationMs: wire.durationMs,
@@ -295,11 +367,14 @@ class VisionWorkerClient {
         [frontImage.buffer, backImage.buffer]
       );
 
-      const processedBlob = transferableToBlob(wire.processedImage);
+      const [processedBlob, thumbnailBlob] = await Promise.all([
+        transferableToBlob(wire.processedImage),
+        transferableToBlob(wire.thumbnailImage),
+      ]);
       return {
         originalBlob: processedBlob,
         processedBlob,
-        thumbnailBlob: transferableToBlob(wire.thumbnailImage),
+        thumbnailBlob,
         width: wire.width,
         height: wire.height,
         durationMs: wire.durationMs,

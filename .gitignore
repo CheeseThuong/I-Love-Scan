@@ -3,4 +3,12 @@ dist
 dist-ssr
 *.local
 .DS_Store
+ml/.venv
+ml/data
+ml/checkpoints
+ml/__pycache__
+ml/reports
+tests/artifacts
+playwright-report
+test-results
 

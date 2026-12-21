@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   ChevronLeft,
   ChevronRight,
   Crop,
@@ -9,11 +10,11 @@ import {
   RotateCw,
   ScanText,
   Sparkles,
-  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import type { FilterMode, ScannerPage } from '../types/scanner';
+import { triggerHaptic } from '../utils/canvasMemory';
 import { formatBytes } from '../utils/format';
 import { BlobImage } from './BlobImage';
 
@@ -70,13 +71,106 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   onOpenOcr,
 }) => {
   const [zoom, setZoom] = useState(1);
+  const [swipeOffset, setSwipeOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const swipeStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const lastTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
 
   const index = pages.findIndex((p) => p.id === activePageId);
   const page = index >= 0 ? pages[index] : null;
 
   useEffect(() => {
     setZoom(1);
+    setSwipeOffset({ x: 0, y: 0 });
   }, [activePageId]);
+
+  // Mobile Touch Gestures: Pinch-to-Zoom (2 fingers), Double-Tap Zoom, Swipe Left/Right & Swipe Down to Close
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse') return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      const [p1, p2] = Array.from(pointersRef.current.values());
+      pinchStartRef.current = {
+        dist: Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+        zoom,
+      };
+      swipeStartRef.current = null;
+      setSwipeOffset({ x: 0, y: 0 });
+      return;
+    }
+
+    if (pointersRef.current.size === 1) {
+      const now = performance.now();
+      const prev = lastTapRef.current;
+      if (prev && now - prev.t < 290 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 36) {
+        lastTapRef.current = null;
+        triggerHaptic(10);
+        setZoom((z) => (z > 1.15 ? 1 : 2));
+        swipeStartRef.current = null;
+        return;
+      }
+      lastTapRef.current = { t: now, x: e.clientX, y: e.clientY };
+      swipeStartRef.current = { x: e.clientX, y: e.clientY, t: now };
+    }
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' || !pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const [p1, p2] = Array.from(pointersRef.current.values());
+      const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const nextZoom = Math.max(
+        1,
+        Math.min(3, pinchStartRef.current.zoom * (curDist / pinchStartRef.current.dist))
+      );
+      setZoom(Number(nextZoom.toFixed(2)));
+      return;
+    }
+
+    if (pointersRef.current.size === 1 && swipeStartRef.current && zoom <= 1.05) {
+      const dx = e.clientX - swipeStartRef.current.x;
+      const dy = e.clientY - swipeStartRef.current.y;
+      setSwipeOffset({ x: dx, y: dy > 0 ? dy : 0 });
+    }
+  };
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+
+    if (swipeStartRef.current && zoom <= 1.05) {
+      const dx = e.clientX - swipeStartRef.current.x;
+      const dy = e.clientY - swipeStartRef.current.y;
+      swipeStartRef.current = null;
+      setSwipeOffset({ x: 0, y: 0 });
+
+      // Swipe down to close
+      if (dy > 95 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+        triggerHaptic(10);
+        onClose();
+        return;
+      }
+      // Swipe left / right to navigate pages
+      if (Math.abs(dx) > 58 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        if (dx < 0 && index < pages.length - 1) {
+          triggerHaptic(8);
+          onChangePage(pages[index + 1].id);
+        } else if (dx > 0 && index > 0) {
+          triggerHaptic(8);
+          onChangePage(pages[index - 1].id);
+        }
+      }
+    } else {
+      swipeStartRef.current = null;
+      setSwipeOffset({ x: 0, y: 0 });
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -148,23 +242,28 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-zinc-900/80 text-zinc-300 hover:bg-zinc-800 hover:text-white backdrop-blur-md transition"
-          aria-label="Đóng xem nhanh"
+          className="inline-flex h-11 min-w-[68px] items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-semibold text-white hover:bg-indigo-500 shadow-lg transition"
+          aria-label="Xong"
         >
-          <X className="h-4 w-4" />
+          <Check className="h-4 w-4" />
+          <span>Xong</span>
         </button>
       </div>
 
-      {/* Main High-Res Fit-to-Viewport (85% Viewport) Stage */}
+      {/* Main High-Res Fit-to-Viewport Stage with Swipe / Pinch / Double-Tap Gestures */}
       <div
-        className="relative flex-1 overflow-auto flex items-center justify-center p-4"
+        className="relative flex-1 overflow-auto flex items-center justify-center p-4 touch-none select-none"
         onClick={(e) => e.stopPropagation()}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerUp}
+        onPointerCancel={handleStagePointerUp}
       >
         {index > 0 && (
           <button
             type="button"
             onClick={() => onChangePage(pages[index - 1].id)}
-            className="fixed left-4 top-1/2 -translate-y-1/2 z-20 flex h-10 w-10 items-center justify-center rounded-2xl border border-white/15 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800 backdrop-blur-md transition"
+            className="fixed left-3 top-1/2 -translate-y-1/2 z-20 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/15 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800 backdrop-blur-md transition"
             aria-label="Trang trước"
           >
             <ChevronLeft className="h-5 w-5" />
@@ -176,13 +275,17 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           style={{
             width: `${Math.round(88 * zoom)}vw`,
             height: `${Math.round(82 * zoom)}dvh`,
+            transform:
+              swipeOffset.x !== 0 || swipeOffset.y !== 0
+                ? `translate(${Math.round(swipeOffset.x * 0.45)}px, ${Math.round(swipeOffset.y * 0.6)}px)`
+                : undefined,
           }}
           className="flex items-center justify-center transition-all duration-150"
         >
           <BlobImage
             blob={page.processedBlob}
             alt={`Xem nhanh trang ${index + 1}`}
-            className="h-full w-full object-contain drop-shadow-2xl"
+            className="h-full w-full object-contain drop-shadow-2xl pointer-events-none"
           />
         </div>
 
@@ -190,7 +293,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           <button
             type="button"
             onClick={() => onChangePage(pages[index + 1].id)}
-            className="fixed right-4 top-1/2 -translate-y-1/2 z-20 flex h-10 w-10 items-center justify-center rounded-2xl border border-white/15 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800 backdrop-blur-md transition"
+            className="fixed right-3 top-1/2 -translate-y-1/2 z-20 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/15 bg-zinc-900/80 text-zinc-200 hover:bg-zinc-800 backdrop-blur-md transition"
             aria-label="Trang tiếp theo"
           >
             <ChevronRight className="h-5 w-5" />
@@ -198,16 +301,16 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         )}
       </div>
 
-      {/* Bottom Floating Glass Toolbar */}
+      {/* Bottom Floating Glass Toolbar (>= 44px touch targets) */}
       <div
-        className="pb-safe z-20 flex justify-center px-4 pb-4"
+        className="pb-safe z-20 flex justify-center px-3 pb-4"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-wrap items-center justify-center gap-1 rounded-2xl border border-white/15 bg-zinc-900/85 p-1.5 text-xs backdrop-blur-md shadow-xl">
           <button
             type="button"
             onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-            className="rounded-xl p-2 text-zinc-300 hover:bg-white/10 hover:text-white transition"
+            className="flex h-11 w-11 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/10 hover:text-white transition"
             title="Thu nhỏ (-)"
           >
             <ZoomOut className="h-4 w-4" />
@@ -215,15 +318,15 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           <button
             type="button"
             onClick={() => setZoom(1)}
-            className="min-w-[3.4rem] rounded-xl px-2 py-1.5 font-medium text-zinc-200 hover:bg-white/10 tabular-nums transition"
+            className="min-h-[44px] min-w-[44px] rounded-xl px-2 font-medium text-zinc-200 hover:bg-white/10 tabular-nums transition"
             title="Vừa khung 85% (0)"
           >
             {zoom === 1 ? 'Vừa' : `${Math.round(zoom * 100)}%`}
           </button>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
-            className="rounded-xl p-2 text-zinc-300 hover:bg-white/10 hover:text-white transition"
+            onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+            className="flex h-11 w-11 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/10 hover:text-white transition"
             title="Phóng to (+)"
           >
             <ZoomIn className="h-4 w-4" />
@@ -234,19 +337,19 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           <button
             type="button"
             onClick={() => onRotate(page)}
-            className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-white/10 transition"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 font-medium text-zinc-200 hover:bg-white/10 transition"
             title="Xoay phải 90° (R)"
           >
-            <RotateCw className="h-3.5 w-3.5" />
+            <RotateCw className="h-4 w-4" />
             <span className="hidden sm:inline">Xoay</span>
           </button>
           <button
             type="button"
             onClick={() => onReprocess(page)}
-            className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium text-indigo-300 hover:bg-indigo-500/20 hover:text-indigo-200 transition"
-            title="Xử lý lại trang này từ ảnh gốc bằng Vision Engine v3 (Auto Pro)"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 font-medium text-indigo-300 hover:bg-indigo-500/20 hover:text-indigo-200 transition"
+            title="Xử lý lại trang này từ ảnh gốc bằng Flatbed v4 (Auto Pro)"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="h-4 w-4" />
             <span className="hidden sm:inline">Xử lý lại</span>
           </button>
           <button
@@ -255,9 +358,9 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
               onClose();
               onOpenCrop(page.id);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-white/10 transition"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 font-medium text-zinc-200 hover:bg-white/10 transition"
           >
-            <Crop className="h-3.5 w-3.5" />
+            <Crop className="h-4 w-4" />
             <span className="hidden sm:inline">Cắt & Lọc</span>
           </button>
           <button
@@ -266,18 +369,18 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
               onClose();
               onOpenOcr(page.id);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium text-zinc-200 hover:bg-white/10 transition"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 font-medium text-zinc-200 hover:bg-white/10 transition"
           >
-            <ScanText className="h-3.5 w-3.5" />
+            <ScanText className="h-4 w-4" />
             <span className="hidden sm:inline">OCR</span>
           </button>
           <button
             type="button"
-            onClick={() => setZoom((z) => (z === 1 ? 1.75 : 1))}
-            className="rounded-xl p-2 text-zinc-300 hover:bg-white/10 hover:text-white transition"
+            onClick={() => setZoom((z) => (z === 1 ? 2 : 1))}
+            className="flex h-11 w-11 items-center justify-center rounded-xl text-zinc-300 hover:bg-white/10 hover:text-white transition"
             title="Chuyển tỷ lệ xem"
           >
-            <Maximize2 className="h-3.5 w-3.5" />
+            <Maximize2 className="h-4 w-4" />
           </button>
         </div>
       </div>

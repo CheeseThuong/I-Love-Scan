@@ -1,0 +1,12 @@
+# Core PyTorch (install CUDA build via --index-url https://download.pytorch.org/whl/cu126 on NVIDIA GPUs)
+torch>=2.5.0
+torchvision>=0.20.0
+albumentations>=1.4.18
+opencv-python-headless>=4.10.0
+pillow>=10.4.0
+numpy>=1.26.0
+tqdm>=4.66.0
+onnx>=1.17.0
+onnxruntime>=1.20.0
+onnxscript>=0.1.0
+

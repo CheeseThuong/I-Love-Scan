@@ -11,7 +11,114 @@ import type {
   ExportRequest,
   ExportSignatureAssetInput,
 } from '../../types/workers';
+import { releaseCanvas } from '../../utils/canvasMemory';
 import { TaskQueue } from '../../utils/serialQueue';
+
+function supportsWorkerOffscreenCanvas(): boolean {
+  return (
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof OffscreenCanvas.prototype?.convertToBlob === 'function'
+  );
+}
+
+/**
+ * Fallback main-thread True Pixel Redaction & resize flattener ONLY for WebKit/Safari
+ * environments where Worker OffscreenCanvas is unavailable. Heavy PDF/DOCX/ZIP assembly
+ * still executes 100% inside `export.worker.ts`.
+ */
+async function preFlattenPagesForWebKit(
+  pages: ExportPageInput[],
+  signatures: ExportSignatureAssetInput[],
+  options: { maxLongEdge: number; mimeType: 'image/jpeg' | 'image/png'; quality: number; bakeSignatures: boolean }
+): Promise<ExportPageInput[]> {
+  if (supportsWorkerOffscreenCanvas() || typeof document === 'undefined') {
+    return pages;
+  }
+  const sigMap = new Map(signatures.map((s) => [s.id, s.blob]));
+  const result: ExportPageInput[] = [];
+
+  for (const page of pages) {
+    const hasRedactions = Boolean(page.redactions && page.redactions.length > 0);
+    const hasAnnotations = Boolean(options.bakeSignatures && page.annotations && page.annotations.length > 0);
+    const longEdge = Math.max(page.width || 1, page.height || 1);
+    const needsWork =
+      hasRedactions ||
+      hasAnnotations ||
+      longEdge > options.maxLongEdge ||
+      options.mimeType === 'image/png';
+
+    if (!needsWork) {
+      result.push(page);
+      continue;
+    }
+
+    const bitmap = await createImageBitmap(page.processedBlob);
+    const canvas = document.createElement('canvas');
+    try {
+      const scale = Math.max(bitmap.width, bitmap.height) > options.maxLongEdge
+        ? options.maxLongEdge / Math.max(bitmap.width, bitmap.height)
+        : 1;
+      const outW = Math.max(32, Math.round(bitmap.width * scale));
+      const outH = Math.max(32, Math.round(bitmap.height * scale));
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: hasRedactions });
+      if (!ctx) {
+        result.push(page);
+        continue;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(bitmap, 0, 0, outW, outH);
+
+      if (page.redactions && page.redactions.length > 0) {
+        for (const rect of page.redactions) {
+          const rx = Math.max(0, Math.floor(rect.x * outW));
+          const ry = Math.max(0, Math.floor(rect.y * outH));
+          const rw = Math.max(1, Math.min(outW - rx, Math.ceil(rect.width * outW)));
+          const rh = Math.max(1, Math.min(outH - ry, Math.ceil(rect.height * outH)));
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+      }
+
+      if (options.bakeSignatures && page.annotations && page.annotations.length > 0) {
+        for (const ann of page.annotations) {
+          const sigBlob = sigMap.get(ann.signatureId);
+          if (!sigBlob) continue;
+          const sigBmp = await createImageBitmap(sigBlob);
+          try {
+            const ax = ann.x * outW;
+            const ay = ann.y * outH;
+            const aw = ann.width * outW;
+            const ah = ann.height * outH;
+            ctx.save();
+            ctx.globalAlpha = Math.max(0.05, Math.min(1, ann.opacity));
+            ctx.translate(ax + aw / 2, ay + ah / 2);
+            ctx.rotate((ann.rotation * Math.PI) / 180);
+            ctx.drawImage(sigBmp, -aw / 2, -ah / 2, aw, ah);
+            ctx.restore();
+          } finally {
+            sigBmp.close();
+          }
+        }
+      }
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), options.mimeType, options.quality)
+      );
+      result.push(
+        blob
+          ? { ...page, processedBlob: blob, width: outW, height: outH }
+          : page
+      );
+    } finally {
+      bitmap.close();
+      releaseCanvas(canvas);
+    }
+  }
+  return result;
+}
 
 export interface ExportProgressCallback {
   (progress: { status: string; progress: number }): void;
@@ -124,65 +231,93 @@ class ExportWorkerClient {
     });
   }
 
-  exportPdf(
+  async exportPdf(
     pages: ExportPageInput[],
     options: PdfExportOptions,
     signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
+    const maxLongEdge =
+      options.compression === 'email' ? 1200 : options.compression === 'balanced' ? 1650 : 2400;
+    const quality =
+      options.compression === 'email' ? 0.68 : options.compression === 'balanced' ? 0.82 : 0.92;
+    const prepared = await preFlattenPagesForWebKit(pages, signatures, {
+      maxLongEdge,
+      mimeType: 'image/jpeg',
+      quality,
+      bakeSignatures: false,
+    });
     return this.dispatch(
       {
         id: `exp_pdf_${++this.seq}`,
         type: 'export-pdf',
-        payload: { pages, signatures, options },
+        payload: { pages: prepared, signatures, options },
       },
       onProgress
     );
   }
 
-  splitPdf(
+  async splitPdf(
     pages: ExportPageInput[],
     options: PdfSplitOptions,
     signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
+    const prepared = await preFlattenPagesForWebKit(pages, signatures, {
+      maxLongEdge: 1800,
+      mimeType: 'image/jpeg',
+      quality: 0.85,
+      bakeSignatures: false,
+    });
     return this.dispatch(
       {
         id: `exp_split_${++this.seq}`,
         type: 'split-pdf',
-        payload: { pages, signatures, options },
+        payload: { pages: prepared, signatures, options },
       },
       onProgress
     );
   }
 
-  exportImages(
+  async exportImages(
     pages: ExportPageInput[],
     options: ImageBatchExportOptions,
     signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
+    const prepared = await preFlattenPagesForWebKit(pages, signatures, {
+      maxLongEdge: 2400,
+      mimeType: options.format === 'png' ? 'image/png' : 'image/jpeg',
+      quality: options.quality,
+      bakeSignatures: true,
+    });
     return this.dispatch(
       {
         id: `exp_img_${++this.seq}`,
         type: 'export-images',
-        payload: { pages, signatures, options },
+        payload: { pages: prepared, signatures, options },
       },
       onProgress
     );
   }
 
-  exportDocx(
+  async exportDocx(
     pages: ExportPageInput[],
     options: DocxExportOptions,
     signatures: ExportSignatureAssetInput[] = [],
     onProgress?: ExportProgressCallback
   ): Promise<ExportOutput> {
+    const prepared = await preFlattenPagesForWebKit(pages, signatures, {
+      maxLongEdge: 1600,
+      mimeType: 'image/jpeg',
+      quality: 0.86,
+      bakeSignatures: true,
+    });
     return this.dispatch(
       {
         id: `exp_docx_${++this.seq}`,
         type: 'export-docx',
-        payload: { pages, signatures, options },
+        payload: { pages: prepared, signatures, options },
       },
       onProgress
     );

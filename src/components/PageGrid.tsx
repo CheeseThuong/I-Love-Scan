@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   DndContext,
   DragOverlay,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   closestCenter,
   useSensor,
   useSensors,
@@ -29,6 +30,7 @@ import {
   FileDown,
   FileText,
   FileUp,
+  GripVertical,
   PenTool,
   RefreshCw,
   RotateCw,
@@ -39,6 +41,7 @@ import {
   X,
 } from 'lucide-react';
 import type { FilterMode, ScannerPage } from '../types/scanner';
+import { triggerHaptic } from '../utils/canvasMemory';
 import { BlobImage } from './BlobImage';
 
 const FILTER_LABELS: Record<FilterMode, string> = {
@@ -83,7 +86,9 @@ interface SortablePageCardProps {
   isSelected: boolean;
   isPrimary: boolean;
   anySelected: boolean;
+  selectionMode: boolean;
   onCardClick: (e: React.MouseEvent) => void;
+  onLongPressSelect: () => void;
   onToggleCheckbox: () => void;
   onOpenQuickLook: () => void;
   onOpenCropEditor: () => void;
@@ -97,7 +102,9 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
   isSelected,
   isPrimary,
   anySelected,
+  selectionMode,
   onCardClick,
+  onLongPressSelect,
   onToggleCheckbox,
   onOpenQuickLook,
   onOpenCropEditor,
@@ -113,6 +120,42 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
     isDragging,
   } = useSortable({ id: page.id });
 
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressFiredRef = useRef(false);
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  };
+
+  const handleTouchPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    longPressFiredRef.current = false;
+    longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressFiredRef.current = true;
+      longPressTimerRef.current = null;
+      triggerHaptic(15);
+      onLongPressSelect();
+    }, 350);
+  };
+
+  const handleTouchPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!longPressOriginRef.current) return;
+    if (
+      Math.hypot(
+        e.clientX - longPressOriginRef.current.x,
+        e.clientY - longPressOriginRef.current.y
+      ) > 10
+    ) {
+      cancelLongPress();
+    }
+  };
+
   const style: React.CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition,
@@ -126,14 +169,27 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
     <div
       ref={setNodeRef}
       style={style}
-      {...attributes}
-      {...listeners}
-      onClick={onCardClick}
+      onPointerDown={handleTouchPointerDown}
+      onPointerMove={handleTouchPointerMove}
+      onPointerUp={cancelLongPress}
+      onPointerCancel={cancelLongPress}
+      onClick={(e) => {
+        if (longPressFiredRef.current) {
+          longPressFiredRef.current = false;
+          e.preventDefault();
+          return;
+        }
+        if (selectionMode) {
+          onToggleCheckbox();
+          return;
+        }
+        onCardClick(e);
+      }}
       onDoubleClick={(e) => {
         e.stopPropagation();
         onOpenQuickLook();
       }}
-      className={`group relative flex flex-col select-none rounded-xl transition-all duration-150 cursor-grab active:cursor-grabbing ${
+      className={`group relative flex flex-col select-none rounded-xl transition-all duration-150 ${
         isDragging
           ? 'opacity-30 scale-[0.98] ring-2 ring-dashed ring-indigo-600/70 bg-indigo-500/5'
           : ''
@@ -159,7 +215,7 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
           />
         </div>
 
-        {/* Multi-Select Checkbox (Top-Left) */}
+        {/* Multi-Select Checkbox (Top-Left, 44x44px invisible touch hit area) */}
         <button
           type="button"
           onPointerDown={(e) => e.stopPropagation()}
@@ -168,15 +224,32 @@ const SortablePageCard: React.FC<SortablePageCardProps> = ({
             onToggleCheckbox();
           }}
           aria-label={`Chọn trang ${index + 1}`}
-          className={`absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-md border transition ${
-            isSelected
-              ? 'border-indigo-600 bg-indigo-600 text-white'
-              : anySelected
-                ? 'border-zinc-400/80 bg-white/90 text-transparent hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
-                : 'border-zinc-300 bg-white/90 text-transparent opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
-          }`}
+          className="absolute left-0 top-0 z-10 flex h-11 w-11 items-start justify-start p-2"
         >
-          <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+          <span
+            className={`flex h-6 w-6 items-center justify-center rounded-md border transition ${
+              isSelected
+                ? 'border-indigo-600 bg-indigo-600 text-white'
+                : anySelected || selectionMode
+                  ? 'border-zinc-400/80 bg-white/90 text-transparent hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
+                  : 'border-zinc-300 bg-white/90 text-transparent opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:border-indigo-600 dark:border-zinc-600 dark:bg-zinc-900/90'
+            }`}
+          >
+            <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+          </span>
+        </button>
+
+        {/* Dedicated Touch & Mouse Drag Handle (avoids fighting vertical scroll on mobile!) */}
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute right-0 bottom-11 z-10 flex h-9 w-9 items-center justify-center rounded-lg text-zinc-500 hover:bg-white/80 hover:text-zinc-900 touch-none cursor-grab active:cursor-grabbing dark:text-zinc-400 dark:hover:bg-zinc-900/80"
+          aria-label={`Kéo sắp xếp trang ${index + 1}`}
+          title="Kéo để đổi vị trí trang"
+        >
+          <GripVertical className="h-4 w-4" />
         </button>
 
         {/* Subtle Status Indicator (Top-Right) */}
@@ -311,10 +384,15 @@ export const PageGrid: React.FC<PageGridProps> = ({
 }) => {
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
 
+  // Separate MouseSensor & TouchSensor (delay 220ms, tolerance 8px) so mobile scroll never fights drag
   const sensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: { distance: 6 },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: { delay: 220, tolerance: 8 },
     }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
@@ -410,12 +488,33 @@ export const PageGrid: React.FC<PageGridProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          {pages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (selectionMode || selectedCount > 0) {
+                  setSelectionMode(false);
+                  onClearSelection();
+                } else {
+                  setSelectionMode(true);
+                }
+              }}
+              className={`min-h-[44px] md:min-h-0 rounded-xl md:rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                selectionMode || selectedCount > 0
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                  : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200'
+              }`}
+            >
+              {selectionMode || selectedCount > 0 ? 'Xong' : 'Chọn'}
+            </button>
+          )}
+
           {pages.length > 0 && (
             <button
               type="button"
               onClick={selectedCount === pages.length ? onClearSelection : onSelectAll}
-              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition"
+              className="hidden sm:inline-flex rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition"
             >
               {selectedCount === pages.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}
             </button>
@@ -425,18 +524,18 @@ export const PageGrid: React.FC<PageGridProps> = ({
             type="button"
             disabled={pages.length === 0}
             onClick={() => onReprocessPages(pageIds)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
-            title="Chạy lại Vision Engine v3 (Full-Res + Cân phẳng + Auto Pro Khử chói) từ ảnh gốc cho mọi trang"
+            className="inline-flex min-h-[44px] md:min-h-0 items-center gap-1.5 rounded-xl md:rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
+            title="Chạy lại Flatbed Vision v4 (Full-Res + Cân phẳng + Auto Pro Khử chói) từ ảnh gốc cho mọi trang"
           >
             <RefreshCw className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span className="hidden sm:inline">Xử lý lại (v3)</span>
+            <span className="hidden sm:inline">Xử lý lại</span>
           </button>
 
           <button
             type="button"
             disabled={batchOcrRunning || pages.length === 0}
             onClick={() => onOcrPages(pageIds)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
+            className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition"
           >
             <ScanText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
             {batchOcrRunning ? 'Đang OCR...' : 'OCR tất cả'}
@@ -445,10 +544,10 @@ export const PageGrid: React.FC<PageGridProps> = ({
           <button
             type="button"
             onClick={onUploadClick}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 transition"
+            className="inline-flex min-h-[44px] md:min-h-0 items-center gap-1.5 rounded-xl md:rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 transition"
           >
             <FileUp className="h-3.5 w-3.5" />
-            Thêm trang
+            <span>Thêm</span>
           </button>
         </div>
       </div>
@@ -479,7 +578,14 @@ export const PageGrid: React.FC<PageGridProps> = ({
                   isSelected={selectedPageIds.has(page.id)}
                   isPrimary={primaryPageId === page.id}
                   anySelected={selectedCount > 0}
+                  selectionMode={selectionMode}
                   onCardClick={(e) => onCardClick(page.id, index, e)}
+                  onLongPressSelect={() => {
+                    setSelectionMode(true);
+                    if (!selectedPageIds.has(page.id)) {
+                      onToggleCheckbox(page.id, index);
+                    }
+                  }}
                   onToggleCheckbox={() => onToggleCheckbox(page.id, index)}
                   onOpenQuickLook={() => onOpenQuickLook(page.id)}
                   onOpenCropEditor={() => onOpenCropEditor(page.id)}
@@ -536,33 +642,39 @@ export const PageGrid: React.FC<PageGridProps> = ({
         </DndContext>
       </div>
 
-      {/* Floating Glass Bulk Action Bar (visible when >= 1 page is selected) */}
-      {selectedCount > 0 && (
-        <div className="pointer-events-none fixed bottom-20 lg:bottom-6 inset-x-0 z-30 flex justify-center px-3">
-          <div className="studio-glass pointer-events-auto relative flex flex-wrap items-center justify-center gap-1 px-2.5 py-2 shadow-lg">
-            <span className="px-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
-              {selectedCount} trang
-            </span>
+      {/* Sliding Floating Bulk Action Bar (visible in multi-select mode or when >= 1 page selected) */}
+      {(selectedCount > 0 || selectionMode) && (
+        <div className="pointer-events-none fixed bottom-[76px] md:bottom-6 inset-x-0 z-30 flex justify-center px-2.5">
+          <div className="studio-glass pointer-events-auto relative flex flex-wrap items-center justify-center gap-1 px-2.5 py-2 shadow-lg max-w-full">
+            <button
+              type="button"
+              onClick={selectedCount === pages.length ? onClearSelection : onSelectAll}
+              className="min-h-[44px] md:min-h-0 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-500/15 tabular-nums transition"
+            >
+              {selectedCount === pages.length ? 'Bỏ hết' : `Chọn tất cả (${selectedCount})`}
+            </button>
 
             <div className="h-4 w-px bg-zinc-200 dark:bg-white/15" />
 
             <button
               type="button"
+              disabled={selectedCount === 0}
               onClick={() => onRotatePages(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
               title="Xoay hàng loạt 90° (R)"
             >
-              <RotateCw className="h-3.5 w-3.5" />
+              <RotateCw className="h-4 w-4 md:h-3.5 md:w-3.5" />
               <span className="hidden md:inline">Xoay</span>
             </button>
 
             <button
               type="button"
+              disabled={selectedCount === 0}
               onClick={() => onReprocessPages(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-500/15 transition"
-              title="Xử lý lại trang chọn từ ảnh gốc bằng Vision Engine v3 (Auto Pro)"
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-40 dark:text-indigo-300 dark:hover:bg-indigo-500/15 transition"
+              title="Xử lý lại trang chọn từ ảnh gốc bằng Flatbed v4 (Auto Pro)"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-4 w-4 md:h-3.5 md:w-3.5" />
               <span className="hidden md:inline">Xử lý lại</span>
             </button>
 
@@ -570,15 +682,16 @@ export const PageGrid: React.FC<PageGridProps> = ({
             <div className="relative">
               <button
                 type="button"
+                disabled={selectedCount === 0}
                 onClick={() => setFilterMenuOpen((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium disabled:opacity-40 transition ${
                   filterMenuOpen
                     ? 'bg-indigo-600 text-white'
                     : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
                 }`}
                 title="Áp bộ lọc hàng loạt"
               >
-                <Wand2 className="h-3.5 w-3.5" />
+                <Wand2 className="h-4 w-4 md:h-3.5 md:w-3.5" />
                 <span className="hidden md:inline">Bộ lọc</span>
               </button>
               {filterMenuOpen && (
@@ -599,7 +712,7 @@ export const PageGrid: React.FC<PageGridProps> = ({
                         setFilterMenuOpen(false);
                         onBatchFilterPages(selectedIdsArray, fid);
                       }}
-                      className="block w-full rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
+                      className="block w-full min-h-[40px] rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-700 hover:bg-indigo-600 hover:text-white dark:text-zinc-200 transition"
                     >
                       {flabel}
                     </button>
@@ -610,18 +723,20 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
             <button
               type="button"
+              disabled={selectedCount === 0}
               onClick={() => onExtractSelectedPdf(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
               title="Trích xuất các trang đang chọn thành PDF mới"
             >
-              <FileDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <FileDown className="h-4 w-4 md:h-3.5 md:w-3.5 text-indigo-600 dark:text-indigo-400" />
               <span className="hidden md:inline">Xuất PDF</span>
             </button>
 
             <button
               type="button"
+              disabled={selectedCount === 0}
               onClick={() => onDuplicatePages(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              className="hidden sm:inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
               title="Nhân bản trang chọn"
             >
               <CopyPlus className="h-3.5 w-3.5" />
@@ -634,7 +749,7 @@ export const PageGrid: React.FC<PageGridProps> = ({
                 onClick={() =>
                   onComposeCccdSelected([selectedIdsArray[0], selectedIdsArray[1]])
                 }
-                className="inline-flex items-center gap-1 rounded-xl bg-indigo-600/10 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-600 hover:text-white dark:bg-indigo-500/20 dark:text-indigo-300 transition"
+                className="inline-flex min-h-[44px] md:min-h-0 items-center gap-1 rounded-xl bg-indigo-600/10 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-600 hover:text-white dark:bg-indigo-500/20 dark:text-indigo-300 transition"
                 title="Ghép 2 trang đã chọn thành 1 trang A4 CCCD"
               >
                 <CreditCard className="h-3.5 w-3.5" />
@@ -644,9 +759,9 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
             <button
               type="button"
-              disabled={batchOcrRunning}
+              disabled={batchOcrRunning || selectedCount === 0}
               onClick={() => onOcrPages(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
+              className="hidden sm:inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:text-zinc-200 dark:hover:bg-white/10 transition"
               title="Chạy OCR cho các trang đang chọn"
             >
               <ScanText className="h-3.5 w-3.5" />
@@ -655,12 +770,13 @@ export const PageGrid: React.FC<PageGridProps> = ({
 
             <button
               type="button"
+              disabled={selectedCount === 0}
               onClick={() => onDeletePages(selectedIdsArray)}
-              className="inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 transition"
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-40 dark:text-rose-400 dark:hover:bg-rose-500/15 transition"
               title="Xóa trang chọn (Delete)"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Xóa</span>
+              <Trash2 className="h-4 w-4 md:h-3.5 md:w-3.5" />
+              <span className="hidden sm:inline">Xóa</span>
             </button>
 
             <div className="h-4 w-px bg-zinc-200 dark:bg-white/15" />
@@ -669,13 +785,15 @@ export const PageGrid: React.FC<PageGridProps> = ({
               type="button"
               onClick={() => {
                 setFilterMenuOpen(false);
+                setSelectionMode(false);
                 onClearSelection();
               }}
-              className="rounded-xl p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white transition"
-              aria-label="Bỏ chọn"
-              title="Bỏ chọn (Esc)"
+              className="inline-flex min-h-[44px] md:min-h-0 items-center justify-center rounded-xl bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-900 transition"
+              aria-label="Xong chọn nhiều trang"
+              title="Xong (Esc)"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-3.5 w-3.5 mr-1 md:hidden" />
+              <span>Xong</span>
             </button>
           </div>
         </div>

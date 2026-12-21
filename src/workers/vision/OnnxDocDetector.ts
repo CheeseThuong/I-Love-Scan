@@ -386,7 +386,9 @@ export class OnnxDocDetector {
       }
       const meanP = count > 0 ? sumP / count : 0;
       const fill = Math.min(1, bestArea / Math.max(1, quadArea(quad) * plane));
-      return { corners: quad, confidence: Math.max(0, Math.min(0.99, meanP * (0.4 + 0.6 * fill))) };
+      const confidence = Math.max(0, Math.min(0.99, meanP * (0.4 + 0.6 * fill)));
+      if (confidence < 0.42) return null;
+      return { corners: quad, confidence };
     } finally {
       scope.dispose();
     }

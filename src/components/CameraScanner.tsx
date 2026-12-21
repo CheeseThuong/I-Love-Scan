@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   CreditCard,
+  Crop,
   FileImage,
   Flashlight,
   Focus,
@@ -47,7 +48,7 @@ export interface CapturedCameraItem {
 interface CameraScannerProps {
   useOnnx: boolean;
   initialMode?: CameraCaptureMode;
-  onComplete: (items: CapturedCameraItem[]) => void;
+  onComplete: (items: CapturedCameraItem[], options?: { openCropEditor?: boolean }) => void;
   onClose: () => void;
 }
 
@@ -165,6 +166,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
   const [autoSnapshot, setAutoSnapshot] = useState<AutoCaptureSnapshot | null>(null);
 
   const [captured, setCaptured] = useState<CapturedCameraItem[]>([]);
+  const [singleReviewItem, setSingleReviewItem] = useState<CapturedCameraItem | null>(null);
   const [cccdFront, setCccdFront] = useState<{ blob: Blob; corners?: QuadPoints } | null>(null);
   const [composingCccd, setComposingCccd] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
@@ -565,7 +567,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             blob,
             detectedCorners: currentQuad,
           };
-          onComplete([singleItem]);
+          setSingleReviewItem(singleItem);
           return;
         }
 
@@ -704,6 +706,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       if (
         isPageVisibleRef.current &&
         !isDetectingRef.current &&
+        !singleReviewItem &&
         now - lastDetectMsRef.current >= minIntervalMs &&
         video &&
         video.readyState >= 2 &&
@@ -722,7 +725,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       cancelled = true;
       window.cancelAnimationFrame(rafId);
     };
-  }, [cameraReady, deviceProfile.liveDetectIntervalMs, handleCapture]);
+  }, [cameraReady, deviceProfile.liveDetectIntervalMs, handleCapture, singleReviewItem]);
 
   const handleSelectMode = (nextMode: CameraCaptureMode) => {
     setCaptureMode(nextMode);
@@ -811,7 +814,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/10 backdrop-blur-md hover:bg-white/20"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-white/10 backdrop-blur-md hover:bg-white/20"
           aria-label="Đóng camera"
         >
           <X className="h-5 w-5" />
@@ -853,13 +856,13 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           )}
         </div>
 
-        {/* Right Controls: Lens Switcher, Auto-Capture, Torch, Switch Facing */}
+        {/* Right Controls: Lens Switcher, Auto-Capture, Torch, Switch Facing (>= 44x44px) */}
         <div className="flex items-center gap-1.5 shrink-0">
           {facingMode === 'environment' && rearLenses.length > 1 && (
             <button
               type="button"
               onClick={handleCycleRearLens}
-              className="inline-flex h-9 items-center gap-1 rounded-full bg-white/15 px-2.5 text-[11px] font-semibold text-white backdrop-blur-md hover:bg-white/25 tabular-nums"
+              className="inline-flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-full bg-white/15 px-2.5 text-[11px] font-semibold text-white backdrop-blur-md hover:bg-white/25 tabular-nums"
               title="Chuyển ống kính sau (chọn ống kính 1× chính để nét nhất)"
             >
               <Aperture className="h-3.5 w-3.5 text-indigo-300" />
@@ -877,7 +880,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                 return next;
               });
             }}
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-semibold backdrop-blur-md transition ${
+            className={`inline-flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-full px-3 text-xs font-semibold backdrop-blur-md transition ${
               autoCapture
                 ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-950/50'
                 : 'bg-white/10 text-slate-200 hover:bg-white/20'
@@ -892,7 +895,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             <button
               type="button"
               onClick={() => void toggleTorch()}
-              className={`flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition ${
+              className={`flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition ${
                 torchOn
                   ? 'bg-amber-400 text-slate-950 shadow-lg shadow-amber-900/50'
                   : 'bg-white/10 text-white hover:bg-white/20'
@@ -910,7 +913,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
               setSelectedDeviceId(null);
               setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
             }}
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 backdrop-blur-md hover:bg-white/20"
+            className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 backdrop-blur-md hover:bg-white/20"
             aria-label="Đổi camera trước/sau"
           >
             <RefreshCw className="h-4 w-4" />
@@ -1203,7 +1206,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           </div>
         )}
 
-        {/* Capture Mode Selector */}
+        {/* Capture Mode Selector (>= 44px touch height) */}
         <div className="mx-auto flex max-w-md items-center gap-1 rounded-2xl bg-zinc-900 p-1 ring-1 ring-white/10">
           {MODE_OPTIONS.map((opt) => {
             const Icon = opt.icon;
@@ -1213,7 +1216,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                 key={opt.id}
                 type="button"
                 onClick={() => handleSelectMode(opt.id)}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                className={`flex flex-1 min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-semibold transition ${
                   active
                     ? 'bg-indigo-600 text-white shadow'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -1226,36 +1229,44 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           })}
         </div>
 
-        {/* Shutter Bar with Dedicated Native 12MP HDR Camera Fallback */}
+        {/* Standardized Mobile Shutter Bar: Left (Hủy + Thư viện/HDR) | Center (72x72px Shutter + Auto Ring) | Right (Hoàn thành (N) + Thumbnail) */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1">
             <button
               type="button"
+              onClick={onClose}
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center rounded-xl px-2 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-white/10"
+            >
+              <span>Hủy</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => galleryInputRef.current?.click()}
-              className="flex flex-col items-center gap-0.5 rounded-xl px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-white/10"
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-2 py-1.5 text-[10px] text-slate-300 hover:bg-white/10"
               title="Chọn ảnh từ thư viện"
             >
-              <ImagePlus className="h-5 w-5" />
+              <ImagePlus className="h-4 w-4" />
               <span>Thư viện</span>
             </button>
 
             <button
               type="button"
               onClick={() => nativeCameraInputRef.current?.click()}
-              className="flex flex-col items-center gap-0.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition"
-              title="Chụp thẳng bằng Camera gốc 12MP HDR của máy (chống rung quang học + lấy nét laser) rồi tự cân phẳng v4"
+              className="flex min-h-[44px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-2 py-1.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25 transition"
+              title="Chụp thẳng bằng Camera gốc 12MP HDR của máy rồi tự cân phẳng v4"
             >
-              <Smartphone className="h-5 w-5 text-indigo-300" />
-              <span>HDR 12MP</span>
+              <Smartphone className="h-4 w-4 text-indigo-300" />
+              <span>HDR</span>
             </button>
           </div>
 
-          {/* Main Shutter Button */}
+          {/* 72x72px Main Shutter Button with Integrated Auto-Capture Progress Ring */}
           <button
             type="button"
             disabled={!cameraReady || composingCccd}
             onClick={() => void handleCapture('manual')}
-            className="relative flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-4 border-white/95 bg-white/15 active:scale-95 transition disabled:opacity-40"
+            className="relative flex h-[72px] w-[72px] shrink-0 items-center justify-center rounded-full bg-white/10 active:scale-95 transition disabled:opacity-40"
             aria-label={
               captureMode === 'cccd'
                 ? cccdFront
@@ -1264,24 +1275,123 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
                 : 'Chụp trang tài liệu'
             }
           >
+            <svg className="pointer-events-none absolute inset-0 h-[72px] w-[72px] -rotate-90" viewBox="0 0 72 72">
+              <circle
+                cx="36"
+                cy="36"
+                r="33"
+                fill="none"
+                stroke="rgba(255,255,255,0.9)"
+                strokeWidth="3.5"
+              />
+              {autoCapture && autoSnapshot && autoSnapshot.progress > 0 && (
+                <circle
+                  cx="36"
+                  cy="36"
+                  r="33"
+                  fill="none"
+                  stroke="#10b981"
+                  strokeWidth="4.5"
+                  strokeLinecap="round"
+                  strokeDasharray={2 * Math.PI * 33}
+                  strokeDashoffset={2 * Math.PI * 33 * (1 - autoSnapshot.progress)}
+                  className="transition-all duration-100"
+                />
+              )}
+            </svg>
             <span
-              className={`h-12 w-12 rounded-full shadow-lg transition-colors ${
+              className={`h-14 w-14 rounded-full shadow-lg transition-colors ${
                 phase === 'locking' ? 'bg-emerald-400' : 'bg-white'
               }`}
             />
           </button>
 
-          {/* Finish Batch Queue CTA */}
+          {/* Right: Hoàn thành (N) with Thumbnail & Count Badge */}
           <button
             type="button"
             disabled={captured.length === 0 || composingCccd}
             onClick={() => onComplete(captured)}
-            className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums"
+            className="flex min-h-[44px] items-center gap-2 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums transition"
           >
-            <Check className="h-4 w-4" />
-            <span>Xong ({captured.length})</span>
+            {captured.length > 0 && (
+              <span className="relative h-8 w-6 shrink-0 overflow-hidden rounded border border-white/40 bg-black">
+                <BlobImage
+                  blob={captured[captured.length - 1].precomposed?.thumbnailBlob ?? captured[captured.length - 1].blob}
+                  alt="Trang vừa chụp"
+                  className="h-full w-full object-cover"
+                />
+                <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-500 px-0.5 text-[9px] font-bold text-slate-950">
+                  {captured.length}
+                </span>
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              <Check className="h-4 w-4" />
+              Hoàn thành ({captured.length})
+            </span>
           </button>
         </div>
+
+        {/* Single-Shot Confirmation Overlay: Chụp lại | Sửa 4 góc | Xong */}
+        {singleReviewItem && (
+          <div className="fixed inset-0 z-40 flex flex-col bg-black text-white">
+            <div className="pt-safe flex items-center justify-between border-b border-white/10 px-4 py-3">
+              <span className="text-sm font-semibold">Xem lại trang vừa chụp</span>
+              <button
+                type="button"
+                onClick={() => setSingleReviewItem(null)}
+                className="flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-white"
+                aria-label="Đóng xem lại"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="flex-1 flex items-center justify-center overflow-hidden p-4 bg-zinc-950">
+              <BlobImage
+                blob={singleReviewItem.blob}
+                alt="Xem lại trang chụp đơn"
+                className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
+              />
+            </div>
+            <div className="pb-safe grid grid-cols-3 gap-2 border-t border-white/10 bg-zinc-950 px-4 pt-3 pb-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setSingleReviewItem(null);
+                  autoCapRef.current.reset();
+                }}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/20"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Chụp lại
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const item = singleReviewItem;
+                  setSingleReviewItem(null);
+                  onComplete([item], { openCropEditor: true });
+                }}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/20 px-3 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/30"
+              >
+                <Crop className="h-4 w-4" />
+                Sửa 4 góc
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const item = singleReviewItem;
+                  setSingleReviewItem(null);
+                  onComplete([item]);
+                }}
+                className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                <Check className="h-4 w-4" />
+                Xong
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Gallery File Picker (no capture attribute so user can pick existing photos) */}
         <input

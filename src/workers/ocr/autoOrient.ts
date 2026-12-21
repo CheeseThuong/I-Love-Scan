@@ -134,6 +134,9 @@ export function detectTextOrientation90(
  * whether the document text is lying sideways (90°/270°).
  */
 export function analyzeBitmapSideways(bitmap: ImageBitmap): ProjectionOrientationMetrics {
+  if (typeof OffscreenCanvas === 'undefined') {
+    return { isSideways: false, verticalToHorizontalRatio: 1, inkRatio: 0 };
+  }
   const maxDim = 420;
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const w = Math.max(32, Math.round(bitmap.width * scale));

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   CreditCard,
   Download,
   FileCheck2,
@@ -19,7 +20,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
-  X,
 } from 'lucide-react';
 import type {
   DocxContentMode,
@@ -38,6 +38,7 @@ import type {
   SignatureAsset,
 } from '../types/scanner';
 import { useDebouncedRafCallback } from '../hooks/useDebouncedCallback';
+import { useVisualViewportOffset } from '../hooks/useVisualViewportOffset';
 import { exportClient } from '../services/workers/exportClient';
 import { createId, deleteExportRecord, saveExportRecord } from '../db/scannerDb';
 import { buildSplitPlan } from '../utils/pageRanges';
@@ -49,6 +50,7 @@ import {
   shareOrDownloadBlob,
 } from '../utils/format';
 import { BlobImage } from './BlobImage';
+import { MobileBottomSheet } from './MobileBottomSheet';
 
 type StudioSection = 'pdf' | 'split' | 'convert' | 'cccd';
 
@@ -159,6 +161,30 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mobileAdvancedSheetOpen, setMobileAdvancedSheetOpen] = useState(false);
+  const { keyboardHeight, isKeyboardOpen } = useVisualViewportOffset();
+
+  const resetAdvancedPdfOptions = () => {
+    setShowPageNumbers(true);
+    setPageNumberPosition('bottom-center');
+    setPageNumberFormat('trang-slash');
+    setPageNumberPrefix('Trang');
+    setPageNumberFontSize(10);
+    setPageNumberColor('#334155');
+    setSkipCoverPage(false);
+    setHeaderText('');
+    setFooterText('');
+    setWatermarkText('');
+    setWatermarkOpacityDraft(0.18);
+    setWatermarkOpacity(0.18);
+    setWatermarkTiled(false);
+    setWatermarkColor('#4f46e5');
+    setStripMetadata(true);
+    setUserPassword('');
+    setOwnerPassword('');
+    setBlockPrinting(false);
+    setBlockCopying(false);
+    setBlockModifying(false);
+  };
 
   useEffect(() => {
     setTitle(activeDoc.title);
@@ -486,7 +512,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     setSection(item.id);
                     setErrorMsg(null);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
+                  className={`min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
                     active
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
@@ -678,7 +704,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => setMobileAdvancedSheetOpen(true)}
-                  className="w-full flex items-center justify-between rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs font-medium text-zinc-800 active:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
+                  className="w-full min-h-[48px] flex items-center justify-between rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs font-medium text-zinc-800 active:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
                 >
                   <span className="inline-flex items-center gap-2">
                     <SlidersHorizontal className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
@@ -690,40 +716,148 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 </button>
               </div>
 
-              {/* Advanced PDF Options (Inline on Desktop >= 768px, Bottom Sheet on Mobile < 768px) */}
-              <div
-                className={
-                  mobileAdvancedSheetOpen
-                    ? 'fixed inset-0 z-50 flex flex-col justify-end bg-zinc-950/55 backdrop-blur-xs md:static md:block md:bg-transparent md:backdrop-blur-none'
-                    : 'hidden md:block space-y-4'
+              {/* Mobile Drag-Dismissible 3-Part Bottom Sheet for Advanced PDF Options */}
+              <MobileBottomSheet
+                open={mobileAdvancedSheetOpen}
+                title="Tùy chọn PDF nâng cao"
+                subtitle="Số trang tiếng Việt · Watermark · Bảo mật AES-256"
+                onClose={() => setMobileAdvancedSheetOpen(false)}
+                footer={
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={resetAdvancedPdfOptions}
+                      className="min-h-[44px] rounded-xl border border-zinc-200 px-3.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200"
+                    >
+                      Đặt lại
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileAdvancedSheetOpen(false)}
+                      className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-700"
+                    >
+                      <Check className="h-4 w-4" />
+                      Áp dụng
+                    </button>
+                  </div>
                 }
-                onClick={() => {
-                  if (mobileAdvancedSheetOpen) setMobileAdvancedSheetOpen(false);
-                }}
               >
-                <div
-                  className={
-                    mobileAdvancedSheetOpen
-                      ? 'max-h-[78dvh] overflow-y-auto rounded-t-2xl border-t border-zinc-200 bg-white p-5 pb-safe space-y-4 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 md:max-h-none md:overflow-visible md:rounded-none md:border-0 md:bg-transparent md:p-0 md:shadow-none'
-                      : 'space-y-4'
-                  }
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {mobileAdvancedSheetOpen && (
-                    <div className="md:hidden flex items-center justify-between pb-2 border-b border-zinc-200 dark:border-zinc-800">
-                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                        Tùy chọn PDF nâng cao
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setMobileAdvancedSheetOpen(false)}
-                        className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                        aria-label="Đóng bảng tùy chọn"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
+                <div className="space-y-4">
+                  <div className="space-y-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      <input
+                        type="checkbox"
+                        checked={showPageNumbers}
+                        onChange={(e) => setShowPageNumbers(e.target.checked)}
+                        className="h-4 w-4 rounded accent-indigo-600"
+                      />
+                      Đánh số trang tiếng Việt (Roboto-Regular.ttf)
+                    </label>
+                    {showPageNumbers && (
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {PAGE_NUM_POSITIONS.map((pos) => (
+                          <button
+                            key={pos.id}
+                            type="button"
+                            onClick={() => setPageNumberPosition(pos.id)}
+                            className={`min-h-[40px] rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                              pageNumberPosition === pos.id
+                                ? 'border-indigo-600 bg-indigo-600 text-white'
+                                : 'border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                            }`}
+                          >
+                            {pos.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <input
+                      type="text"
+                      value={headerText}
+                      onChange={(e) => setHeaderText(e.target.value)}
+                      placeholder="Header đầu trang (tùy chọn)"
+                      className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                    />
+                    <input
+                      type="text"
+                      value={footerText}
+                      onChange={(e) => setFooterText(e.target.value)}
+                      placeholder="Footer chân trang (tùy chọn)"
+                      className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                    />
+                  </div>
+
+                  <div className="border-t border-zinc-200 pt-3 space-y-2.5 dark:border-zinc-800">
+                    <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      Watermark tiếng Việt
+                    </span>
+                    <input
+                      type="text"
+                      value={watermarkText}
+                      onChange={(e) => setWatermarkText(e.target.value)}
+                      placeholder="VD: CHỈ DÙNG ĐỂ ĐỐI CHIẾU HỒ SƠ"
+                      className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                    />
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                      <input
+                        type="checkbox"
+                        checked={watermarkTiled}
+                        onChange={(e) => setWatermarkTiled(e.target.checked)}
+                        className="h-4 w-4 rounded accent-indigo-600"
+                      />
+                      Lặp lưới chéo toàn trang (bản sao CCCD)
+                    </label>
+                  </div>
+
+                  <div className="border-t border-zinc-200 pt-3 space-y-2.5 dark:border-zinc-800">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      <FileLock2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                      Bảo mật AES-256 & Xóa Metadata
+                    </span>
+                    <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                      <input
+                        type="checkbox"
+                        checked={stripMetadata}
+                        onChange={(e) => setStripMetadata(e.target.checked)}
+                        className="h-4 w-4 rounded accent-indigo-600"
+                      />
+                      Xóa sạch Metadata ẩn (Author, Creator)
+                    </label>
+                    <input
+                      type="password"
+                      value={userPassword}
+                      onChange={(e) => setUserPassword(e.target.value)}
+                      placeholder="Mật khẩu mở file (tùy chọn)"
+                      autoComplete="new-password"
+                      className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-950"
+                    />
+                    <div className="flex flex-wrap gap-3 text-xs text-zinc-600 dark:text-zinc-400">
+                      <label className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={blockPrinting}
+                          onChange={(e) => setBlockPrinting(e.target.checked)}
+                          className="h-4 w-4 rounded accent-indigo-600"
+                        />
+                        Chặn in
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={blockCopying}
+                          onChange={(e) => setBlockCopying(e.target.checked)}
+                          className="h-4 w-4 rounded accent-indigo-600"
+                        />
+                        Chặn sao chép
+                      </label>
                     </div>
-                  )}
+                  </div>
+                </div>
+              </MobileBottomSheet>
+
+              {/* Desktop Inline Advanced PDF Options (>= 768px) */}
+              <div className="hidden md:block space-y-4">
+              <div>
 
               {/* Vietnamese Page Numbers (6 Positions) & Header/Footer */}
               <div className="border-t border-zinc-200/80 pt-4 space-y-3 dark:border-zinc-800">
@@ -1005,13 +1139,13 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                 </div>
               )}
 
-              {/* Primary Export Button */}
+              {/* Primary Export Button (>= 44px touch targets) */}
               <div className="border-t border-zinc-200/80 pt-4 flex flex-wrap items-center gap-2.5 dark:border-zinc-800">
                 <button
                   type="button"
                   disabled={exporting || pages.length === 0}
                   onClick={() => void handleExportPdf()}
-                  className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-40 transition tabular-nums"
+                  className="flex-1 sm:flex-none min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-40 transition tabular-nums"
                 >
                   {exporting ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1028,7 +1162,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleShareRecord(latestExport)}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-700 transition md:bg-white md:border md:border-zinc-200 md:text-zinc-700 md:hover:bg-zinc-50 md:dark:border-zinc-700 md:dark:bg-zinc-800 md:dark:text-zinc-200"
+                      className="min-h-[48px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 transition md:bg-white md:border md:border-zinc-200 md:text-zinc-700 md:hover:bg-zinc-50 md:dark:border-zinc-700 md:dark:bg-zinc-800 md:dark:text-zinc-200"
                     >
                       <Share2 className="h-4 w-4" />
                       {webShareAvailable
@@ -1038,7 +1172,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => downloadBlob(latestExport.blob, latestExport.fileName)}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                      className="min-h-[48px] inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
                     >
                       <Download className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                       Tải xuống
@@ -1567,6 +1701,23 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
           )}
         </div>
       </div>
+      {/* Mobile Virtual Keyboard Accessory Bar (lifted directly above keyboard via visualViewport) */}
+      {isKeyboardOpen && !mobileAdvancedSheetOpen && (
+        <div
+          style={{ bottom: `${keyboardHeight}px` }}
+          className="md:hidden fixed inset-x-0 z-40 flex items-center justify-between border-t border-zinc-200 bg-white/95 px-4 py-2 backdrop-blur-md shadow-lg dark:border-zinc-800 dark:bg-zinc-900/95"
+        >
+          <span className="text-xs text-zinc-500">Đang nhập thông tin xuất tệp</span>
+          <button
+            type="button"
+            onClick={() => (document.activeElement as HTMLElement | null)?.blur?.()}
+            className="min-h-[40px] inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-4 text-xs font-semibold text-white"
+          >
+            <Check className="h-4 w-4" />
+            Xong
+          </button>
+        </div>
+      )}
     </div>
   );
 };

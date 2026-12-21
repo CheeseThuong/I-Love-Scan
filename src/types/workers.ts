@@ -21,6 +21,11 @@ import type {
 export interface TransferableImage {
   buffer: ArrayBuffer;
   mimeType: string;
+  /** Set when transferring raw RGBA pixels for WebKit/Safari builds lacking Worker OffscreenCanvas */
+  rawWidth?: number;
+  rawHeight?: number;
+  encodeFormat?: ProcessedOutputFormat;
+  encodeQuality?: number;
 }
 
 // ==================== VISION WORKER PROTOCOL ====================

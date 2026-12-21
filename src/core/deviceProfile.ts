@@ -106,8 +106,8 @@ export function computeDeviceProfile(env: DeviceEnvInput): DeviceProfile {
   }
 
   // Mobile High (flagship iPhone/iPad & >4GB Android)
-  // On iOS Safari, cap WASM pthreads strictly at 1–2 (preferring 1 when <= 4 cores, 2 on 6+ cores)
-  const iosSafeThreads = isIOS ? (cores >= 6 ? 2 : 1) : Math.min(2, cores);
+  // On iOS Safari / WebKit, force 1 WASM thread (SIMD) to prevent nested pthread worker deadlocks & RAM bloat
+  const iosSafeThreads = isIOS ? 1 : Math.min(2, cores);
 
   return {
     tier: 'mobile_high',

@@ -6,11 +6,11 @@ import {
   PenTool,
   Stamp,
   Type,
-  X,
 } from 'lucide-react';
 import type { SignatureAsset } from '../types/scanner';
 import { createId } from '../db/scannerDb';
 import { releaseCanvas } from '../utils/canvasMemory';
+import { MobileBottomSheet } from './MobileBottomSheet';
 
 type CreatorTab = 'draw' | 'type' | 'upload';
 
@@ -335,35 +335,35 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
     (tab === 'upload' && uploadedFile !== null);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/60 backdrop-blur-sm p-4"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-xl rounded-2xl border border-zinc-200 bg-white shadow-2xl overflow-hidden dark:border-zinc-800 dark:bg-zinc-950"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5 dark:border-zinc-800">
-          <div>
-            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              Tạo Chữ ký / Con dấu trong suốt (PNG)
-            </h3>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              Lưu cục bộ dạng Blob trong IndexedDB để tái sử dụng trên mọi tài liệu
-            </p>
-          </div>
+    <MobileBottomSheet
+      open
+      title="Tạo Chữ ký / Con dấu trong suốt (PNG)"
+      subtitle="Lưu cục bộ dạng Blob trong IndexedDB để tái sử dụng trên mọi tài liệu"
+      maxWidthClass="md:max-w-xl"
+      onClose={onClose}
+      footer={
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="min-h-[44px] rounded-xl border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
           >
-            <X className="h-4 w-4" />
+            Hủy
+          </button>
+          <button
+            type="button"
+            disabled={!canSave || saving}
+            onClick={() => void handleCommit()}
+            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40 transition"
+          >
+            <Check className="h-4 w-4" />
+            {saving ? 'Đang lưu...' : 'Lưu vào kho chữ ký'}
           </button>
         </div>
-
-        {/* Mode Tabs */}
-        <div className="flex items-center gap-1 border-b border-zinc-200 bg-zinc-50 px-5 py-2 dark:border-zinc-800 dark:bg-zinc-900/60">
+      }
+    >
+      {/* Mode Tabs */}
+      <div className="-mx-4 -mt-4 mb-4 md:-mx-5 md:-mt-5 flex items-center gap-1 border-b border-zinc-200 bg-zinc-50 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900/60 overflow-x-auto">
           {[
             { id: 'draw' as const, label: 'Vẽ mượt (Bezier)', icon: PenTool },
             { id: 'type' as const, label: 'Gõ tên / Con dấu', icon: Type },
@@ -376,7 +376,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                className={`min-h-[40px] shrink-0 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? 'bg-indigo-600 text-white'
                     : 'text-zinc-600 hover:bg-zinc-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800'
@@ -390,7 +390,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-5 space-y-4">
+        <div className="space-y-4">
           {/* Name & Kind + Ink Color */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -586,28 +586,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
             </div>
           )}
         </div>
-
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-xl px-4 py-2 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-          >
-            Hủy
-          </button>
-          <button
-            type="button"
-            disabled={!canSave || saving}
-            onClick={() => void handleCommit()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40 transition"
-          >
-            <Check className="h-4 w-4" />
-            {saving ? 'Đang lưu...' : 'Lưu vào kho chữ ký'}
-          </button>
-        </div>
-      </div>
-    </div>
+    </MobileBottomSheet>
   );
 };
 

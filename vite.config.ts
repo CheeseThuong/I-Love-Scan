@@ -47,7 +47,7 @@ export default defineConfig({
         // Precache App Shell, JS/CSS, Vietnamese TTF font, WASM engines & ONNX model.
         // OCR traineddata packs (*.traineddata.gz) are intentionally excluded here and
         // lazy-cached via Runtime Caching (`scanner-ocr-tessdata-v1`) on first OCR activation.
-        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,ttf,woff2,wasm,onnx}'],
+        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,ttf,woff2,wasm,onnx,json}'],
         globIgnores: ['tessdata/**'],
         cleanupOutdatedCaches: true,
         clientsClaim: true,

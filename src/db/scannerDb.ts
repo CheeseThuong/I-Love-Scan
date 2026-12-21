@@ -8,7 +8,7 @@ import type {
 
 /**
  * Runtime invariant guard: enforces Engineering Rule — ALL binary media
- * in IndexedDB MUST be stored as native Blob objects, NEVER Base64 strings.
+ * passed to IndexedDB MUST be native Blob objects, NEVER Base64 strings.
  */
 function assertBlobOnly(value: unknown, fieldName: string): asserts value is Blob {
   if (!(value instanceof Blob)) {
@@ -16,6 +16,127 @@ function assertBlobOnly(value: unknown, fieldName: string): asserts value is Blo
       `[ScannerDB] Integrity violation: "${fieldName}" must be a Blob, received ${typeof value}. Base64 storage is strictly forbidden.`
     );
   }
+}
+
+interface PackedBinaryBlob {
+  __ilsBin: true;
+  bytes: Uint8Array;
+  type: string;
+}
+
+function isPackedBinaryBlob(v: unknown): v is PackedBinaryBlob {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    (v as PackedBinaryBlob).__ilsBin === true &&
+    (v as PackedBinaryBlob).bytes instanceof Uint8Array
+  );
+}
+
+function unpackMaybeBlob(v: unknown): Blob {
+  if (v instanceof Blob) return v;
+  if (isPackedBinaryBlob(v)) {
+    return new Blob([v.bytes as BlobPart], { type: v.type || 'application/octet-stream' });
+  }
+  return v as Blob;
+}
+
+let idbBlobSupportPromise: Promise<boolean> | null = null;
+
+/**
+ * Probes whether IndexedDB supports storing Blob objects directly.
+ * Standard browsers return true (native Blob storage). WebKit ephemeral / Safari
+ * Private Mode rejects Blob puts with `UnknownError: Error preparing Blob/File data`;
+ * in that mode we transparently store raw binary `Uint8Array` (zero Base64) and
+ * rehydrate back into true `Blob` instances inside Dexie `reading` hooks.
+ */
+function supportsNativeIdbBlob(): Promise<boolean> {
+  if (idbBlobSupportPromise) return idbBlobSupportPromise;
+  if (typeof indexedDB === 'undefined') {
+    idbBlobSupportPromise = Promise.resolve(true);
+    return idbBlobSupportPromise;
+  }
+  idbBlobSupportPromise = new Promise<boolean>((resolve) => {
+    try {
+      const req = indexedDB.open('ILoveScanBlobProbe', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('p')) {
+          req.result.createObjectStore('p');
+        }
+      };
+      req.onerror = () => resolve(false);
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const tx = db.transaction('p', 'readwrite');
+          const putReq = tx.objectStore('p').put(
+            new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/octet-stream' }),
+            'k'
+          );
+          tx.oncomplete = () => {
+            db.close();
+            resolve(true);
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve(false);
+          };
+          putReq.onerror = () => {
+            db.close();
+            resolve(false);
+          };
+        } catch {
+          db.close();
+          resolve(false);
+        }
+      };
+    } catch {
+      resolve(false);
+    }
+  });
+  return idbBlobSupportPromise;
+}
+
+async function prepareBlobForStore(blob: Blob): Promise<Blob | PackedBinaryBlob> {
+  if (await supportsNativeIdbBlob()) return blob;
+  const buf = await blob.arrayBuffer();
+  return {
+    __ilsBin: true,
+    bytes: new Uint8Array(buf),
+    type: blob.type || 'application/octet-stream',
+  };
+}
+
+async function preparePageForStore(page: ScannerPage): Promise<ScannerPage> {
+  if (await supportsNativeIdbBlob()) return page;
+  const [originalBlob, processedBlob, thumbnailBlob] = await Promise.all([
+    prepareBlobForStore(page.originalBlob),
+    prepareBlobForStore(page.processedBlob),
+    prepareBlobForStore(page.thumbnailBlob),
+  ]);
+  return {
+    ...page,
+    originalBlob: originalBlob as unknown as Blob,
+    processedBlob: processedBlob as unknown as Blob,
+    thumbnailBlob: thumbnailBlob as unknown as Blob,
+  };
+}
+
+async function preparePageChangesForStore(
+  changes: Partial<ScannerPage>
+): Promise<Partial<ScannerPage>> {
+  if (await supportsNativeIdbBlob()) return changes;
+  const next: Partial<ScannerPage> = { ...changes };
+  if (changes.originalBlob) {
+    next.originalBlob = (await prepareBlobForStore(changes.originalBlob)) as unknown as Blob;
+  }
+  if (changes.processedBlob) {
+    next.processedBlob = (await prepareBlobForStore(changes.processedBlob)) as unknown as Blob;
+  }
+  if (changes.thumbnailBlob) {
+    next.thumbnailBlob = (await prepareBlobForStore(changes.thumbnailBlob)) as unknown as Blob;
+  }
+  return next;
 }
 
 class ScannerDatabase extends Dexie {
@@ -36,6 +157,23 @@ class ScannerDatabase extends Dexie {
       pages: 'id, documentId, order, [documentId+order], createdAt',
       exports: 'id, documentId, format, createdAt',
       signatures: 'id, createdAt, kind',
+    });
+
+    // Transparently rehydrate binary-packed Blobs on WebKit Private Mode reads
+    this.pages.hook('reading', (obj: ScannerPage) => {
+      if (!obj) return obj;
+      if (isPackedBinaryBlob(obj.originalBlob)) obj.originalBlob = unpackMaybeBlob(obj.originalBlob);
+      if (isPackedBinaryBlob(obj.processedBlob)) obj.processedBlob = unpackMaybeBlob(obj.processedBlob);
+      if (isPackedBinaryBlob(obj.thumbnailBlob)) obj.thumbnailBlob = unpackMaybeBlob(obj.thumbnailBlob);
+      return obj;
+    });
+    this.exports.hook('reading', (obj: ExportRecord) => {
+      if (obj && isPackedBinaryBlob(obj.blob)) obj.blob = unpackMaybeBlob(obj.blob);
+      return obj;
+    });
+    this.signatures.hook('reading', (obj: SignatureAsset) => {
+      if (obj && isPackedBinaryBlob(obj.blob)) obj.blob = unpackMaybeBlob(obj.blob);
+      return obj;
     });
   }
 }
@@ -96,8 +234,9 @@ export async function addPage(page: ScannerPage): Promise<ScannerPage> {
   assertBlobOnly(page.processedBlob, 'page.processedBlob');
   assertBlobOnly(page.thumbnailBlob, 'page.thumbnailBlob');
 
+  const storable = await preparePageForStore(page);
   await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
-    await scannerDb.pages.add(page);
+    await scannerDb.pages.add(storable);
     await scannerDb.documents.update(page.documentId, { updatedAt: Date.now() });
   });
   return page;
@@ -120,9 +259,10 @@ export async function updatePage(
   const existing = await scannerDb.pages.get(pageId);
   if (!existing) return;
 
+  const storableChanges = await preparePageChangesForStore(changes);
   const now = Date.now();
   await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
-    await scannerDb.pages.update(pageId, { ...changes, updatedAt: now });
+    await scannerDb.pages.update(pageId, { ...storableChanges, updatedAt: now });
     await scannerDb.documents.update(existing.documentId, { updatedAt: now });
   });
 }
@@ -172,42 +312,44 @@ export async function duplicatePages(pageIds: string[]): Promise<ScannerPage[]> 
   const created: ScannerPage[] = [];
   const now = Date.now();
 
-  await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
-    const allPages = await scannerDb.pages
-      .where('documentId')
-      .equals(docId)
-      .sortBy('order');
-    const selectedSet = new Set(pageIds);
-    const rebuilt: ScannerPage[] = [];
+  const allPages = await scannerDb.pages
+    .where('documentId')
+    .equals(docId)
+    .sortBy('order');
+  const selectedSet = new Set(pageIds);
+  const rebuilt: ScannerPage[] = [];
 
-    for (const p of allPages) {
-      rebuilt.push(p);
-      if (selectedSet.has(p.id)) {
-        const clone: ScannerPage = {
-          ...p,
-          id: createId('pg'),
-          corners: [
-            { ...p.corners[0] },
-            { ...p.corners[1] },
-            { ...p.corners[2] },
-            { ...p.corners[3] },
-          ],
-          redactions: p.redactions ? p.redactions.map((r) => ({ ...r, id: createId('red') })) : undefined,
-          annotations: p.annotations ? p.annotations.map((a) => ({ ...a, id: createId('ann') })) : undefined,
-          createdAt: now,
-          updatedAt: now,
-        };
-        assertBlobOnly(clone.originalBlob, 'duplicate.originalBlob');
-        assertBlobOnly(clone.processedBlob, 'duplicate.processedBlob');
-        assertBlobOnly(clone.thumbnailBlob, 'duplicate.thumbnailBlob');
-        created.push(clone);
-        rebuilt.push(clone);
-      }
+  for (const p of allPages) {
+    rebuilt.push(p);
+    if (selectedSet.has(p.id)) {
+      const clone: ScannerPage = {
+        ...p,
+        id: createId('pg'),
+        corners: [
+          { ...p.corners[0] },
+          { ...p.corners[1] },
+          { ...p.corners[2] },
+          { ...p.corners[3] },
+        ],
+        redactions: p.redactions ? p.redactions.map((r) => ({ ...r, id: createId('red') })) : undefined,
+        annotations: p.annotations ? p.annotations.map((a) => ({ ...a, id: createId('ann') })) : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      assertBlobOnly(clone.originalBlob, 'duplicate.originalBlob');
+      assertBlobOnly(clone.processedBlob, 'duplicate.processedBlob');
+      assertBlobOnly(clone.thumbnailBlob, 'duplicate.thumbnailBlob');
+      created.push(clone);
+      rebuilt.push(clone);
     }
+  }
 
-    await scannerDb.pages.bulkPut(
-      rebuilt.map((p, idx) => ({ ...p, order: idx, updatedAt: now }))
-    );
+  const storableRebuilt = await Promise.all(
+    rebuilt.map((p, idx) => preparePageForStore({ ...p, order: idx, updatedAt: now }))
+  );
+
+  await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
+    await scannerDb.pages.bulkPut(storableRebuilt);
     await scannerDb.documents.update(docId, { updatedAt: now });
   });
 
@@ -222,11 +364,12 @@ export async function restorePages(pagesToRestore: ScannerPage[]): Promise<void>
     assertBlobOnly(page.thumbnailBlob, 'restore.thumbnailBlob');
   }
 
+  const storablePages = await Promise.all(pagesToRestore.map((p) => preparePageForStore(p)));
   const affectedDocIds = [...new Set(pagesToRestore.map((p) => p.documentId))];
   const now = Date.now();
 
   await scannerDb.transaction('rw', scannerDb.pages, scannerDb.documents, async () => {
-    await scannerDb.pages.bulkPut(pagesToRestore);
+    await scannerDb.pages.bulkPut(storablePages);
     for (const docId of affectedDocIds) {
       const allPages = await scannerDb.pages
         .where('documentId')
@@ -259,7 +402,8 @@ export async function reorderPages(
 
 export async function saveExportRecord(record: ExportRecord): Promise<ExportRecord> {
   assertBlobOnly(record.blob, 'record.blob');
-  await scannerDb.exports.add(record);
+  const storableBlob = await prepareBlobForStore(record.blob);
+  await scannerDb.exports.add({ ...record, blob: storableBlob as unknown as Blob });
   return record;
 }
 
@@ -269,7 +413,8 @@ export async function deleteExportRecord(exportId: string): Promise<void> {
 
 export async function saveSignatureAsset(asset: SignatureAsset): Promise<SignatureAsset> {
   assertBlobOnly(asset.blob, 'signature.blob');
-  await scannerDb.signatures.put(asset);
+  const storableBlob = await prepareBlobForStore(asset.blob);
+  await scannerDb.signatures.put({ ...asset, blob: storableBlob as unknown as Blob });
   return asset;
 }
 

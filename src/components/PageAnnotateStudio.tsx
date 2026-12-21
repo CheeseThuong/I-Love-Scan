@@ -1,13 +1,16 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   EyeOff,
   Grid3X3,
   PenTool,
   Plus,
+  Redo2,
   ShieldAlert,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import type {
   PageAnnotation,
@@ -16,6 +19,7 @@ import type {
   SignatureAsset,
 } from '../types/scanner';
 import { createId } from '../db/scannerDb';
+import { triggerHaptic } from '../utils/canvasMemory';
 import { clamp01 } from '../utils/geometry';
 import { BlobImage } from './BlobImage';
 
@@ -27,7 +31,13 @@ interface PageAnnotateStudioProps {
   onUpdatePage: (pageId: string, changes: Partial<ScannerPage>) => Promise<void>;
   onOpenSignatureModal: () => void;
   onDeleteSignature: (sigId: string) => Promise<void>;
+  onDone?: () => void;
   onNavigatePage: (delta: number) => void;
+}
+
+interface AnnotateSnapshot {
+  redactions: RedactionRect[];
+  annotations: PageAnnotation[];
 }
 
 type StudioTool = 'redact' | 'sign';
@@ -58,17 +68,69 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
   onUpdatePage,
   onOpenSignatureModal,
   onDeleteSignature,
+  onDone,
   onNavigatePage,
 }) => {
   const [tool, setTool] = useState<StudioTool>('redact');
   const [redactMode, setRedactMode] = useState<'blackout' | 'pixelate'>('blackout');
   const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
+  const [selectedRedactionId, setSelectedRedactionId] = useState<string | null>(null);
   const [dragOp, setDragOp] = useState<DragOp | null>(null);
+  const [undoHistory, setUndoHistory] = useState<AnnotateSnapshot[]>([]);
+  const [redoHistory, setRedoHistory] = useState<AnnotateSnapshot[]>([]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const redactions = page.redactions ?? [];
   const annotations = page.annotations ?? [];
+
+  useEffect(() => {
+    setUndoHistory([]);
+    setRedoHistory([]);
+    setSelectedAnnId(null);
+    setSelectedRedactionId(null);
+  }, [page.id]);
+
+  const commitAnnotateChange = (nextRedactions: RedactionRect[], nextAnnotations: PageAnnotation[]) => {
+    setUndoHistory((prev) => [...prev.slice(-24), { redactions, annotations }]);
+    setRedoHistory([]);
+    void onUpdatePage(page.id, {
+      redactions: nextRedactions,
+      annotations: nextAnnotations,
+    });
+  };
+
+  const handleLocalUndo = () => {
+    if (undoHistory.length === 0) return;
+    const prevSnap = undoHistory[undoHistory.length - 1];
+    setUndoHistory((h) => h.slice(0, -1));
+    setRedoHistory((r) => [...r.slice(-24), { redactions, annotations }]);
+    void onUpdatePage(page.id, {
+      redactions: prevSnap.redactions,
+      annotations: prevSnap.annotations,
+    });
+  };
+
+  const handleLocalRedo = () => {
+    if (redoHistory.length === 0) return;
+    const nextSnap = redoHistory[redoHistory.length - 1];
+    setRedoHistory((r) => r.slice(0, -1));
+    setUndoHistory((h) => [...h.slice(-24), { redactions, annotations }]);
+    void onUpdatePage(page.id, {
+      redactions: nextSnap.redactions,
+      annotations: nextSnap.annotations,
+    });
+  };
+
+  const handleClearSelectedOrAll = () => {
+    if (selectedAnnId) {
+      removeAnnotation(selectedAnnId);
+    } else if (selectedRedactionId) {
+      removeRedaction(selectedRedactionId);
+    } else if (redactions.length > 0 || annotations.length > 0) {
+      commitAnnotateChange([], []);
+    }
+  };
   const sigMap = useMemo(
     () => new Map(signatures.map((s) => [s.id, s])),
     [signatures]
@@ -90,11 +152,14 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
   const handleStagePointerDown = (e: React.PointerEvent) => {
     if (tool !== 'redact') {
       setSelectedAnnId(null);
+      setSelectedRedactionId(null);
       return;
     }
     const pt = getNormPos(e);
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    setSelectedAnnId(null);
+    setSelectedRedactionId(null);
     setDragOp({
       kind: 'draw-redact',
       startX: pt.x,
@@ -151,7 +216,9 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
           height,
           mode: redactMode,
         };
-        void onUpdatePage(page.id, { redactions: [...redactions, newRect] });
+        setSelectedRedactionId(newRect.id);
+        triggerHaptic(10);
+        commitAnnotateChange([...redactions, newRect], annotations);
       }
     }
     setDragOp(null);
@@ -175,7 +242,9 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
     };
     setTool('sign');
     setSelectedAnnId(newAnn.id);
-    void onUpdatePage(page.id, { annotations: [...annotations, newAnn] });
+    setSelectedRedactionId(null);
+    triggerHaptic(10);
+    commitAnnotateChange(redactions, [...annotations, newAnn]);
   };
 
   const updateSelectedAnn = (patch: Partial<PageAnnotation>) => {
@@ -187,16 +256,19 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
   };
 
   const removeRedaction = (id: string) => {
-    void onUpdatePage(page.id, {
-      redactions: redactions.filter((r) => r.id !== id),
-    });
+    if (selectedRedactionId === id) setSelectedRedactionId(null);
+    commitAnnotateChange(
+      redactions.filter((r) => r.id !== id),
+      annotations
+    );
   };
 
   const removeAnnotation = (id: string) => {
     if (selectedAnnId === id) setSelectedAnnId(null);
-    void onUpdatePage(page.id, {
-      annotations: annotations.filter((a) => a.id !== id),
-    });
+    commitAnnotateChange(
+      redactions,
+      annotations.filter((a) => a.id !== id)
+    );
   };
 
   return (
@@ -221,33 +293,56 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
               className="max-h-[calc(100dvh-230px)] lg:max-h-[calc(100dvh-170px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 select-none"
             />
 
-            {/* Rendered Redaction Boxes */}
-            {redactions.map((rect) => (
-              <div
-                key={rect.id}
-                style={{
-                  left: `${rect.x * 100}%`,
-                  top: `${rect.y * 100}%`,
-                  width: `${rect.width * 100}%`,
-                  height: `${rect.height * 100}%`,
-                }}
-                onPointerDown={(e) => e.stopPropagation()}
-                className={`group absolute border border-rose-500/80 ${
-                  rect.mode === 'pixelate'
-                    ? 'bg-zinc-900/85 backdrop-blur-md'
-                    : 'bg-black'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => removeRedaction(rect.id)}
-                  className="absolute -right-2 -top-2 flex h-5 w-5 items-center justify-center rounded-full bg-rose-600 text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 shadow transition"
-                  title="Xóa vùng che mờ"
+            {/* Rendered Redaction Boxes with ✓ Xong confirmation pill */}
+            {redactions.map((rect) => {
+              const isSelRed = selectedRedactionId === rect.id;
+              return (
+                <div
+                  key={rect.id}
+                  style={{
+                    left: `${rect.x * 100}%`,
+                    top: `${rect.y * 100}%`,
+                    width: `${rect.width * 100}%`,
+                    height: `${rect.height * 100}%`,
+                  }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setSelectedRedactionId(rect.id);
+                    setSelectedAnnId(null);
+                  }}
+                  className={`group absolute border ${
+                    isSelRed ? 'border-2 border-indigo-500 ring-2 ring-indigo-500/40' : 'border-rose-500/80'
+                  } ${
+                    rect.mode === 'pixelate'
+                      ? 'bg-zinc-900/85 backdrop-blur-md'
+                      : 'bg-black'
+                  }`}
                 >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    onClick={() => removeRedaction(rect.id)}
+                    className="absolute -right-2.5 -top-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-rose-600 text-white shadow transition"
+                    title="Xóa vùng che mờ"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                  {isSelRed && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => {
+                        triggerHaptic(8);
+                        setSelectedRedactionId(null);
+                      }}
+                      className="absolute -bottom-9 left-1/2 -translate-x-1/2 z-20 inline-flex min-h-[32px] items-center gap-1 rounded-full bg-emerald-600 px-3 text-[11px] font-semibold text-white shadow-lg whitespace-nowrap"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Xong
+                    </button>
+                  )}
+                </div>
+              );
+            })}
 
             {/* Active Redaction Drag Preview */}
             {dragOp?.kind === 'draw-redact' && (
@@ -313,10 +408,22 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                         type="button"
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={() => removeAnnotation(ann.id)}
-                        className="absolute -right-2.5 -top-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-rose-600 text-white shadow"
+                        className="absolute -right-3 -top-3 flex h-7 w-7 items-center justify-center rounded-full bg-rose-600 text-white shadow"
                         title="Xóa chữ ký khỏi trang"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() => {
+                          triggerHaptic(8);
+                          setSelectedAnnId(null);
+                        }}
+                        className="absolute -top-9 left-1/2 -translate-x-1/2 z-20 inline-flex min-h-[32px] items-center gap-1 rounded-full bg-emerald-600 px-3 text-[11px] font-semibold text-white shadow-lg whitespace-nowrap"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        Xong
                       </button>
                       <button
                         type="button"
@@ -346,32 +453,67 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
           </div>
         </div>
 
-        {/* Floating Glass Pill Toolbar */}
-        <div className="pointer-events-none absolute bottom-4 inset-x-3 z-20 flex justify-center">
-          <div className="studio-glass pointer-events-auto flex flex-wrap items-center gap-1 p-1.5 text-xs">
+        {/* Floating / Sticky Bottom Action Bar: Hoàn tác | Làm lại | Xóa | Hoàn thành */}
+        <div className="pointer-events-none absolute bottom-3 inset-x-2 z-20 flex justify-center">
+          <div className="studio-glass pointer-events-auto flex flex-wrap items-center justify-center gap-1 p-1.5 text-xs shadow-lg">
             <button
               type="button"
               onClick={() => setTool('redact')}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-medium transition ${
+              className={`inline-flex min-h-[44px] md:min-h-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium transition ${
                 tool === 'redact'
                   ? 'bg-indigo-600 text-white'
                   : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
               }`}
             >
               <EyeOff className="h-3.5 w-3.5" />
-              Che mờ thật ({redactions.length})
+              <span>Che mờ ({redactions.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setTool('sign')}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-medium transition ${
+              className={`inline-flex min-h-[44px] md:min-h-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 font-medium transition ${
                 tool === 'sign'
                   ? 'bg-indigo-600 text-white'
                   : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-white/10'
               }`}
             >
               <PenTool className="h-3.5 w-3.5" />
-              Chữ ký & Dấu ({annotations.length})
+              <span>Chữ ký ({annotations.length})</span>
+            </button>
+
+            <div className="mx-0.5 h-4 w-px bg-zinc-200 dark:bg-white/15" />
+
+            <button
+              type="button"
+              disabled={undoHistory.length === 0}
+              onClick={handleLocalUndo}
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-35 dark:text-zinc-200 dark:hover:bg-white/10"
+              title="Hoàn tác"
+            >
+              <Undo2 className="h-4 w-4 md:h-3.5 md:w-3.5" />
+              <span className="hidden sm:inline">Hoàn tác</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={redoHistory.length === 0}
+              onClick={handleLocalRedo}
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-35 dark:text-zinc-200 dark:hover:bg-white/10"
+              title="Làm lại"
+            >
+              <Redo2 className="h-4 w-4 md:h-3.5 md:w-3.5" />
+              <span className="hidden sm:inline">Làm lại</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={redactions.length === 0 && annotations.length === 0}
+              onClick={handleClearSelectedOrAll}
+              className="inline-flex min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-35 dark:text-rose-400 dark:hover:bg-rose-500/15"
+              title="Xóa vùng chọn hoặc xóa tất cả"
+            >
+              <Trash2 className="h-4 w-4 md:h-3.5 md:w-3.5" />
+              <span className="hidden sm:inline">Xóa</span>
             </button>
 
             {totalPages > 1 && (
@@ -382,7 +524,7 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                     type="button"
                     disabled={pageNumber <= 1}
                     onClick={() => onNavigatePage(-1)}
-                    className="rounded-xl p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
+                    className="flex h-10 w-10 md:h-7 md:w-7 items-center justify-center rounded-xl text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </button>
@@ -393,13 +535,27 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
                     type="button"
                     disabled={pageNumber >= totalPages}
                     onClick={() => onNavigatePage(1)}
-                    className="rounded-xl p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
+                    className="flex h-10 w-10 md:h-7 md:w-7 items-center justify-center rounded-xl text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:text-zinc-300 dark:hover:bg-white/10"
                   >
                     <ChevronRight className="h-4 w-4" />
                   </button>
                 </div>
               </>
             )}
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic(10);
+                setSelectedAnnId(null);
+                setSelectedRedactionId(null);
+                onDone?.();
+              }}
+              className="inline-flex min-h-[44px] md:min-h-0 items-center justify-center gap-1 rounded-xl bg-emerald-600 px-3.5 py-1.5 font-semibold text-white hover:bg-emerald-700 shadow-xs transition"
+            >
+              <Check className="h-4 w-4 md:h-3.5 md:w-3.5" />
+              <span>Hoàn thành</span>
+            </button>
           </div>
         </div>
       </div>
