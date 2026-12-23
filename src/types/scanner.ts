@@ -21,6 +21,8 @@ export type SceneType = 'document_text' | 'color_glossy';
 
 export type OcrLanguage = 'vie+eng' | 'vie' | 'eng';
 
+export type OcrEngineMode = 'tesseract' | 'paddle-onnx' | 'ai-vision';
+
 export type DetectionMethod =
   | 'onnx+opencv'
   | 'onnx-seg'
@@ -58,7 +60,10 @@ export interface OcrWord {
 export interface OcrLine {
   text: string;
   confidence: number;
+  /** Pixel coordinates relative to OcrResult.imageWidth x imageHeight */
   bbox: BoundingBox;
+  /** Normalized [0..1] coordinates relative to page dimensions */
+  normBbox?: BoundingBox;
   words: OcrWord[];
 }
 
@@ -67,6 +72,7 @@ export interface OcrResult {
   confidence: number;
   language: OcrLanguage;
   engineName: string;
+  engineMode?: OcrEngineMode;
   durationMs: number;
   imageWidth: number;
   imageHeight: number;
@@ -77,6 +83,14 @@ export interface OcrResult {
   appliedRotationDeg?: RotationAngle;
   /** Whether the OCR language model was served directly from Offline Cache Storage */
   loadedFromOfflineCache?: boolean;
+  /** Clean title suggested directly by AI Vision VLM or OCR heuristics */
+  suggestedTitle?: string;
+  /** Whether fullText contains structured Markdown (headings, bold, tables) from AI Vision */
+  isMarkdown?: boolean;
+  /** True when the page went through Form Ink Preprocessor (red stamp + dotted line removal) */
+  preprocessed?: boolean;
+  /** Number of handwritten / low-confidence lines routed through VietOCR ONNX */
+  vietOcrLinesCount?: number;
 }
 
 export interface CornerDetectionResult {
@@ -107,7 +121,7 @@ export interface RectificationReport {
   orientationRotated90: boolean;
   deskewAngleDeg: number;
   illuminationFlattened: boolean;
-  /** Vision v3/v4 telemetry */
+  /** Vision v3/v4/v5 telemetry */
   sceneType?: SceneType;
   antiGlareApplied?: boolean;
   glarePixelFraction?: number;
@@ -115,6 +129,8 @@ export interface RectificationReport {
   borderTrimmed?: boolean;
   resolutionGuardTriggered?: boolean;
   singlePassRemap?: boolean;
+  /** True when uploaded source was < 500px and soft 2x Lanczos preview upscale was applied */
+  lowResUpscaled?: boolean;
   timings?: PipelineStageTimings;
 }
 
@@ -125,7 +141,9 @@ export interface RedactionRect {
   y: number;
   width: number;
   height: number;
-  mode: 'blackout' | 'pixelate';
+  mode: 'blackout' | 'pixelate' | 'blur';
+  /** True once permanently flattened onto page.processedBlob */
+  baked?: boolean;
 }
 
 /** Placed signature or stamp overlay in normalized [0..1] page coords */
@@ -140,6 +158,8 @@ export interface PageAnnotation {
   rotation: number;
   /** Opacity in (0.1..1] */
   opacity: number;
+  /** True once permanently flattened onto page.processedBlob */
+  baked?: boolean;
 }
 
 /** Reusable transparent PNG signature / stamp stored strictly as Blob in IndexedDB */

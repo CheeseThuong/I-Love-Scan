@@ -62,6 +62,7 @@ import {
 } from './db/scannerDb';
 import type {
   FilterMode,
+  OcrEngineMode,
   OcrLanguage,
   RotationAngle,
   ScannerDocument,
@@ -69,6 +70,20 @@ import type {
   SignatureAsset,
   VisionEngineStatus,
 } from './types/scanner';
+import type {
+  AiVisionConfig,
+  AiVisionFriendlyErrorInfo,
+} from './core/ocr/aiVisionEngine';
+
+const AI_VISION_STORAGE_KEY_LOCAL = 'ils-ai-vision-ocr-config-v1';
+const FALLBACK_AI_VISION_CONFIG: AiVisionConfig = {
+  provider: 'gemini',
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-flash',
+  openaiBaseUrl: 'http://localhost:11434/v1',
+  openaiModel: 'qwen2.5vl:7b',
+  openaiApiKey: '',
+};
 import { useTheme } from './hooks/useTheme';
 import { usePwaStatus } from './hooks/usePwaStatus';
 import { visionClient } from './services/workers/visionClient';
@@ -150,6 +165,40 @@ export function App() {
 
   const [useOnnx, setUseOnnx] = useState(true);
   const [ocrLanguage, setOcrLanguage] = useState<OcrLanguage>('vie+eng');
+  const [ocrEngineMode, setOcrEngineMode] = useState<OcrEngineMode>(() => {
+    try {
+      const saved = localStorage.getItem('ils-ocr-engine-mode-v1');
+      if (saved === 'tesseract' || saved === 'paddle-onnx' || saved === 'ai-vision') {
+        return saved;
+      }
+    } catch {
+      // ignore storage access errors
+    }
+    return 'tesseract';
+  });
+  const [aiVisionConfig, setAiVisionConfig] = useState<AiVisionConfig>(() => {
+    try {
+      const raw = localStorage.getItem(AI_VISION_STORAGE_KEY_LOCAL);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<AiVisionConfig>;
+        return { ...FALLBACK_AI_VISION_CONFIG, ...parsed };
+      }
+    } catch {
+      // ignore
+    }
+    return { ...FALLBACK_AI_VISION_CONFIG };
+  });
+  const [aiVisionSettingsOpen, setAiVisionSettingsOpen] = useState(false);
+  const [aiVisionError, setAiVisionError] = useState<AiVisionFriendlyErrorInfo | null>(null);
+  const [handwritingVietOcr, setHandwritingVietOcr] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('ils-ocr-vietocr-enabled-v1');
+      if (saved === 'false') return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [ocrAutoOrient, setOcrAutoOrient] = useState(true);
   const [visionStatus, setVisionStatus] = useState<VisionEngineStatus>({
     opencvReady: false,
@@ -473,6 +522,15 @@ export function App() {
           };
 
           await addPage(newPage);
+          if (
+            !item.isFromPdf &&
+            Math.max(processed.originalWidth, processed.originalHeight) < 500
+          ) {
+            toast.warning(
+              `Ảnh tải lên có độ phân giải rất nhỏ (${processed.originalWidth}×${processed.originalHeight}px), có thể là ảnh thu nhỏ — hãy chọn ảnh gốc từ Thư viện để chữ rõ nét nhất.`,
+              { duration: 7500 }
+            );
+          }
           setPendingSkeletonCount((c) => Math.max(0, c - 1));
           if (!firstAddedId) firstAddedId = newPage.id;
         }
@@ -1124,32 +1182,116 @@ export function App() {
     []
   );
 
+  const handleChangeOcrEngineMode = useCallback((mode: OcrEngineMode) => {
+    setOcrEngineMode(mode);
+    setAiVisionError(null);
+    try {
+      localStorage.setItem('ils-ocr-engine-mode-v1', mode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleChangeHandwritingVietOcr = useCallback((enabled: boolean) => {
+    setHandwritingVietOcr(enabled);
+    try {
+      localStorage.setItem('ils-ocr-vietocr-enabled-v1', String(enabled));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSaveAiVisionConfig = useCallback((next: AiVisionConfig) => {
+    setAiVisionConfig(next);
+    setAiVisionError(null);
+    try {
+      localStorage.setItem(AI_VISION_STORAGE_KEY_LOCAL, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    toast.success('Đã lưu cấu hình AI Vision cục bộ trên thiết bị.');
+  }, []);
+
+  const handleQuickSwitchToGemini = useCallback(() => {
+    const next: AiVisionConfig = { ...aiVisionConfig, provider: 'gemini' };
+    setAiVisionConfig(next);
+    setAiVisionError(null);
+    try {
+      localStorage.setItem(AI_VISION_STORAGE_KEY_LOCAL, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    setAiVisionSettingsOpen(true);
+  }, [aiVisionConfig]);
+
   const handleRunSingleOcr = useCallback(
-    async (page: ScannerPage, lang: OcrLanguage) => {
+    async (page: ScannerPage, lang: OcrLanguage, modeOverride?: OcrEngineMode) => {
+      const mode = modeOverride ?? ocrEngineMode;
+      let aiMod: typeof import('./core/ocr/aiVisionEngine') | null = null;
+      if (mode === 'ai-vision') {
+        aiMod = await import('./core/ocr/aiVisionEngine');
+        if (!aiMod.isAiVisionConfigured(aiVisionConfig)) {
+          setAiVisionSettingsOpen(true);
+          toast.info('Vui lòng nhập API Key (Gemini) hoặc Base URL (Local VLM) trước khi chạy AI Vision.');
+          return;
+        }
+      }
+
+      setAiVisionError(null);
       setOcrRunning(true);
       setOcrJob({
-        stage: 'downloading-model',
-        status: 'Đang kiểm tra bộ nhớ Offline cho gói ngôn ngữ OCR...',
+        stage: mode === 'ai-vision' ? 'initializing' : 'downloading-model',
+        status:
+          mode === 'ai-vision'
+            ? 'Đang chuẩn bị ảnh 2048px sắc nét gửi trực tiếp tới AI Vision...'
+            : mode === 'paddle-onnx'
+              ? 'Đang kiểm tra bộ nhớ Offline cho Pro ONNX Tiếng Việt...'
+              : 'Đang kiểm tra bộ nhớ Offline cho gói ngôn ngữ OCR...',
         progress: 0.04,
         currentPage: 1,
         totalPages: 1,
+        engineMode: mode,
       });
       try {
-        const output = await ocrClient.recognize(page.processedBlob, lang, {
-          autoOrient: ocrAutoOrient,
-          onProgress: (ev) => {
-            setOcrJob({
-              stage: ev.stage,
-              status: ev.status,
-              progress: ev.progress,
-              currentPage: 1,
-              totalPages: 1,
-              fromCache: ev.fromCache,
-              loadedBytes: ev.loadedBytes,
-              totalBytes: ev.totalBytes,
-            });
-          },
-        });
+        const onProgress = (ev: {
+          stage: OcrJobProgress['stage'];
+          status: string;
+          progress: number;
+          fromCache?: boolean;
+          loadedBytes?: number;
+          totalBytes?: number;
+        }) => {
+          setOcrJob({
+            stage: ev.stage,
+            status: ev.status,
+            progress: ev.progress,
+            currentPage: 1,
+            totalPages: 1,
+            engineMode: mode,
+            fromCache: ev.fromCache,
+            loadedBytes: ev.loadedBytes,
+            totalBytes: ev.totalBytes,
+          });
+        };
+
+        // For AI Vision handwriting: never feed hard B&W binary image; preserve full blue-pen color
+        const aiVisionInputBlob =
+          page.filter === 'document-bw' ? page.originalBlob : page.processedBlob;
+
+        const output =
+          mode === 'ai-vision' && aiMod
+            ? await new aiMod.AiVisionOcrEngine(aiVisionConfig).recognize(aiVisionInputBlob, {
+                language: lang,
+                autoOrient: false,
+                onProgress,
+              })
+            : await ocrClient.recognize(page.processedBlob, lang, {
+                engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
+                autoOrient: ocrAutoOrient,
+                enableHandwritingVietOcr: handwritingVietOcr,
+                onProgress,
+              });
+
         const { result, rotatedBlob, rotatedThumbnailBlob } = output;
         const pageChanges: Partial<ScannerPage> = {
           ocrResult: result,
@@ -1169,21 +1311,40 @@ export function App() {
           ? ` · Tự xoay +${result.appliedRotationDeg}°`
           : '';
         toast.success(
-          `OCR xong: ${result.words.length} từ · Tin cậy ${Math.round(result.confidence)}%${orientNote}`
+          `OCR xong (${result.engineName}): ${result.words.length} từ · Tin cậy ${Math.round(result.confidence)}%${orientNote}`
         );
-        maybeSuggestSmartRename(activeDoc, result.fullText);
+        maybeSuggestSmartRename(activeDoc, result.suggestedTitle || result.fullText);
       } catch (err) {
-        toast.error(`Lỗi OCR: ${err instanceof Error ? err.message : 'Không xác định'}`);
+        if (aiMod && err instanceof aiMod.AiVisionFriendlyError) {
+          setAiVisionError(err.info);
+          toast.error(err.info.title);
+        } else if (aiMod && err instanceof aiMod.AiVisionNotConfiguredError) {
+          setAiVisionSettingsOpen(true);
+          toast.info(err.message);
+        } else {
+          toast.error(`Lỗi OCR: ${err instanceof Error ? err.message : 'Không xác định'}`);
+        }
       } finally {
         setOcrRunning(false);
         setOcrJob(null);
       }
     },
-    [activeDoc, maybeSuggestSmartRename, ocrAutoOrient]
+    [
+      activeDoc,
+      aiVisionConfig,
+      handwritingVietOcr,
+      maybeSuggestSmartRename,
+      ocrAutoOrient,
+      ocrEngineMode,
+    ]
   );
 
   const handleRunBatchOcr = useCallback(
-    async (langOverride?: OcrLanguage, targetPageIds?: string[]) => {
+    async (
+      langOverride?: OcrLanguage,
+      targetPageIds?: string[],
+      modeOverride?: OcrEngineMode
+    ) => {
       const targets =
         targetPageIds && targetPageIds.length > 0
           ? activePages.filter((p) => targetPageIds.includes(p.id))
@@ -1191,8 +1352,21 @@ export function App() {
       if (targets.length === 0) return;
 
       const lang = langOverride ?? ocrLanguage;
+      const mode = modeOverride ?? ocrEngineMode;
+      let aiMod: typeof import('./core/ocr/aiVisionEngine') | null = null;
+      if (mode === 'ai-vision') {
+        aiMod = await import('./core/ocr/aiVisionEngine');
+        if (!aiMod.isAiVisionConfigured(aiVisionConfig)) {
+          setAiVisionSettingsOpen(true);
+          toast.info('Vui lòng cấu hình AI Vision trước khi chạy nhận diện chữ viết tay.');
+          return;
+        }
+      }
+
       setOcrRunning(true);
-      let firstRecognizedText = '';
+      let firstRecognizedTitleSource = '';
+      const aiEngine = aiMod ? new aiMod.AiVisionOcrEngine(aiVisionConfig) : null;
+
       try {
         for (let i = 0; i < targets.length; i++) {
           const p = targets[i];
@@ -1202,34 +1376,58 @@ export function App() {
             progress: i / targets.length,
             currentPage: i + 1,
             totalPages: targets.length,
+            engineMode: mode,
           });
           setProgressHud({
             title: `Đang OCR trang ${i + 1} / ${targets.length}`,
-            detail: `Ngôn ngữ ${lang} · ocr.worker.ts`,
+            detail:
+              mode === 'ai-vision'
+                ? 'AI Vision (Direct Client Fetch)'
+                : `Ngôn ngữ ${lang} · ocr.worker.ts`,
             progress: i / targets.length,
           });
 
-          const output = await ocrClient.recognize(p.processedBlob, lang, {
-            autoOrient: ocrAutoOrient,
-            onProgress: (ev) => {
-              const totalProg = (i + ev.progress) / targets.length;
-              setOcrJob({
-                stage: ev.stage,
-                status: ev.status,
-                progress: totalProg,
-                currentPage: i + 1,
-                totalPages: targets.length,
-                fromCache: ev.fromCache,
-                loadedBytes: ev.loadedBytes,
-                totalBytes: ev.totalBytes,
-              });
-              setProgressHud({
-                title: `Đang OCR trang ${i + 1} / ${targets.length}`,
-                detail: ev.status,
-                progress: totalProg,
-              });
-            },
-          });
+          const onProgress = (ev: {
+            stage: OcrJobProgress['stage'];
+            status: string;
+            progress: number;
+            fromCache?: boolean;
+            loadedBytes?: number;
+            totalBytes?: number;
+          }) => {
+            const totalProg = (i + ev.progress) / targets.length;
+            setOcrJob({
+              stage: ev.stage,
+              status: ev.status,
+              progress: totalProg,
+              currentPage: i + 1,
+              totalPages: targets.length,
+              engineMode: mode,
+              fromCache: ev.fromCache,
+              loadedBytes: ev.loadedBytes,
+              totalBytes: ev.totalBytes,
+            });
+            setProgressHud({
+              title: `Đang OCR trang ${i + 1} / ${targets.length}`,
+              detail: ev.status,
+              progress: totalProg,
+            });
+          };
+
+          const batchAiBlob = p.filter === 'document-bw' ? p.originalBlob : p.processedBlob;
+          const output =
+            aiEngine !== null
+              ? await aiEngine.recognize(batchAiBlob, {
+                  language: lang,
+                  autoOrient: false,
+                  onProgress,
+                })
+              : await ocrClient.recognize(p.processedBlob, lang, {
+                  engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
+                  autoOrient: ocrAutoOrient,
+                  enableHandwritingVietOcr: handwritingVietOcr,
+                  onProgress,
+                });
 
           const { result, rotatedBlob, rotatedThumbnailBlob } = output;
           const pageChanges: Partial<ScannerPage> = {
@@ -1245,22 +1443,165 @@ export function App() {
               360) as RotationAngle;
           }
           await updatePage(p.id, pageChanges);
-          if (!firstRecognizedText && result.fullText.trim()) {
-            firstRecognizedText = result.fullText;
+          if (!firstRecognizedTitleSource && (result.suggestedTitle || result.fullText.trim())) {
+            firstRecognizedTitleSource = result.suggestedTitle || result.fullText;
           }
         }
         toast.success(`Đã nhận diện OCR cho ${targets.length} trang.`);
-        maybeSuggestSmartRename(activeDoc, firstRecognizedText);
+        maybeSuggestSmartRename(activeDoc, firstRecognizedTitleSource);
       } catch (err) {
-        toast.error(`Lỗi OCR hàng loạt: ${err instanceof Error ? err.message : ''}`);
+        if (aiMod && err instanceof aiMod.AiVisionFriendlyError) {
+          setAiVisionError(err.info);
+          toast.error(err.info.title);
+        } else if (aiMod && err instanceof aiMod.AiVisionNotConfiguredError) {
+          setAiVisionSettingsOpen(true);
+        } else {
+          toast.error(`Lỗi OCR hàng loạt: ${err instanceof Error ? err.message : ''}`);
+        }
       } finally {
         setOcrRunning(false);
         setOcrJob(null);
         setProgressHud(null);
       }
     },
-    [activeDoc, activePages, maybeSuggestSmartRename, ocrAutoOrient, ocrLanguage]
+    [
+      activeDoc,
+      activePages,
+      aiVisionConfig,
+      handwritingVietOcr,
+      maybeSuggestSmartRename,
+      ocrAutoOrient,
+      ocrEngineMode,
+      ocrLanguage,
+    ]
   );
+
+  const handleQuickExportWordFromOcr = useCallback(async () => {
+    if (!activeDoc || activePages.length === 0) return;
+    setProgressHud({
+      title: 'Đang xuất Microsoft Word (.docx)',
+      detail: 'Chuyển đổi văn bản, Heading & bảng Markdown...',
+      progress: 0.15,
+    });
+    try {
+      const output = await exportClient.exportDocx(
+        activePages.map((p) => ({
+          id: p.id,
+          processedBlob: p.processedBlob,
+          width: p.width,
+          height: p.height,
+          ocrResult: p.ocrResult,
+          editedText: p.editedText,
+          redactions: p.redactions,
+          annotations: p.annotations,
+        })),
+        {
+          title: activeDoc.title,
+          mode: 'text-and-images',
+          includeHeaderFooter: true,
+        },
+        signatures.map((s) => ({ id: s.id, blob: s.blob })),
+        (ev) =>
+          setProgressHud({
+            title: 'Đang xuất Microsoft Word (.docx)',
+            detail: ev.status,
+            progress: ev.progress,
+          })
+      );
+      await saveExportRecord({
+        id: createId('exp'),
+        documentId: activeDoc.id,
+        format: 'docx',
+        fileName: output.fileName,
+        blob: output.blob,
+        size: output.blob.size,
+        pageCount: activePages.length,
+        createdAt: Date.now(),
+      });
+      downloadBlob(output.blob, output.fileName);
+      toast.success(`Đã xuất "${output.fileName}" (${formatBytes(output.blob.size)}).`);
+    } catch (err) {
+      toast.error(`Lỗi xuất Word: ${err instanceof Error ? err.message : ''}`);
+    } finally {
+      setProgressHud(null);
+    }
+  }, [activeDoc, activePages, signatures]);
+
+  const handleQuickExportSearchablePdfFromOcr = useCallback(async () => {
+    if (!activeDoc || activePages.length === 0) return;
+    setProgressHud({
+      title: 'Đang tạo Searchable PDF (Tiếng Việt)',
+      detail: 'Nhúng lớp chữ tìm kiếm ẩn Roboto-Regular.ttf...',
+      progress: 0.15,
+    });
+    try {
+      const output = await exportClient.exportPdf(
+        activePages.map((p) => ({
+          id: p.id,
+          processedBlob: p.processedBlob,
+          width: p.width,
+          height: p.height,
+          ocrResult: p.ocrResult,
+          editedText: p.editedText,
+          redactions: p.redactions,
+          annotations: p.annotations,
+        })),
+        {
+          title: activeDoc.title,
+          searchable: true,
+          pageSize: 'a4',
+          margin: 'small',
+          orientation: 'auto',
+          compression: 'balanced',
+          watermarkText: '',
+          watermarkOpacity: 0.18,
+          watermarkTiled: false,
+          watermarkColor: '#4f46e5',
+          showPageNumbers: true,
+          pageNumberPosition: 'bottom-center',
+          pageNumberFormat: 'trang-slash',
+          pageNumberPrefix: 'Trang',
+          pageNumberFontSize: 10,
+          pageNumberColor: '#334155',
+          skipCoverPage: false,
+          headerText: '',
+          footerText: '',
+          stripMetadata: true,
+          userPassword: '',
+          ownerPassword: '',
+          blockPrinting: false,
+          blockCopying: false,
+          blockModifying: false,
+        },
+        signatures.map((s) => ({ id: s.id, blob: s.blob })),
+        (ev) =>
+          setProgressHud({
+            title: 'Đang tạo Searchable PDF (Tiếng Việt)',
+            detail: ev.status,
+            progress: ev.progress,
+          })
+      );
+      await saveExportRecord({
+        id: createId('exp'),
+        documentId: activeDoc.id,
+        format: 'searchable-pdf',
+        fileName: output.fileName,
+        blob: output.blob,
+        size: output.blob.size,
+        originalSize: output.originalBytes,
+        pageCount: activePages.length,
+        createdAt: Date.now(),
+      });
+      downloadBlob(output.blob, output.fileName);
+      toast.success(
+        `Đã xuất Searchable PDF "${output.fileName}" (${formatBytes(output.blob.size)}).`
+      );
+    } catch (err) {
+      toast.error(`Lỗi xuất Searchable PDF: ${err instanceof Error ? err.message : ''}`);
+    } finally {
+      setProgressHud(null);
+    }
+  }, [activeDoc, activePages, signatures]);
 
   // ==================== DESKTOP KEYBOARD SHORTCUTS ====================
   // Ctrl/Cmd+Z (Undo), Ctrl/Cmd+A (Select All), Delete (Delete selected),
@@ -1851,7 +2192,7 @@ export function App() {
         </header>
 
         {/* Active Workspace View */}
-        <main className="relative flex-1 overflow-hidden">
+        <main className="relative flex flex-1 min-h-0 flex-col overflow-hidden">
           {activeTab === 'grid' && (
             <PageGrid
               pages={activePages}
@@ -1936,9 +2277,10 @@ export function App() {
                     toast('Đã xóa chữ ký khỏi kho.');
                   }}
                   onDone={() => {
-                    toast.success('Đã lưu che mờ & chữ ký vào trang.');
+                    toast.success('Đã làm phẳng vĩnh viễn vùng che mờ & chữ ký vào trang.');
                     setActiveTab('grid');
                   }}
+                  onCancel={() => setActiveTab('grid')}
                   onNavigatePage={handleNavigatePage}
                 />
               </Suspense>
@@ -1959,11 +2301,22 @@ export function App() {
                   pageNumber={primaryPageIndex + 1}
                   totalPages={activePages.length}
                   language={ocrLanguage}
+                  engineMode={ocrEngineMode}
                   autoOrient={ocrAutoOrient}
+                  handwritingVietOcr={handwritingVietOcr}
+                  aiVisionConfig={aiVisionConfig}
+                  aiVisionSettingsOpen={aiVisionSettingsOpen}
+                  aiVisionError={aiVisionError}
                   onChangeLanguage={setOcrLanguage}
+                  onChangeEngineMode={handleChangeOcrEngineMode}
                   onChangeAutoOrient={setOcrAutoOrient}
+                  onChangeHandwritingVietOcr={handleChangeHandwritingVietOcr}
+                  onSaveAiVisionConfig={handleSaveAiVisionConfig}
+                  onSetAiVisionSettingsOpen={setAiVisionSettingsOpen}
+                  onClearAiVisionError={() => setAiVisionError(null)}
+                  onQuickSwitchToGemini={handleQuickSwitchToGemini}
                   onRunPageOcr={handleRunSingleOcr}
-                  onRunBatchOcr={(lang) => handleRunBatchOcr(lang)}
+                  onRunBatchOcr={(lang, mode) => handleRunBatchOcr(lang, undefined, mode)}
                   onUpdateEditedText={async (pageId, text) => {
                     await updatePage(pageId, { editedText: text });
                   }}
@@ -1972,6 +2325,8 @@ export function App() {
                     await renameDocument(activeDoc.id, nextTitle);
                     toast.success(`Đã đổi tên tài liệu thành "${nextTitle}".`);
                   }}
+                  onQuickExportWord={handleQuickExportWordFromOcr}
+                  onQuickExportSearchablePdf={handleQuickExportSearchablePdfFromOcr}
                   onNavigatePage={handleNavigatePage}
                   ocrRunning={ocrRunning}
                   ocrJob={ocrJob}

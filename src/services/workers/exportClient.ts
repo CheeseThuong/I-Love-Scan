@@ -12,6 +12,7 @@ import type {
   ExportSignatureAssetInput,
 } from '../../types/workers';
 import { releaseCanvas } from '../../utils/canvasMemory';
+import { drawRedactionRectsOnCanvas } from '../../utils/flattenAnnotations';
 import { TaskQueue } from '../../utils/serialQueue';
 
 function supportsWorkerOffscreenCanvas(): boolean {
@@ -38,8 +39,10 @@ async function preFlattenPagesForWebKit(
   const result: ExportPageInput[] = [];
 
   for (const page of pages) {
-    const hasRedactions = Boolean(page.redactions && page.redactions.length > 0);
-    const hasAnnotations = Boolean(options.bakeSignatures && page.annotations && page.annotations.length > 0);
+    const unbakedRedactions = (page.redactions ?? []).filter((r) => !r.baked);
+    const unbakedAnnotations = (page.annotations ?? []).filter((a) => !a.baked);
+    const hasRedactions = unbakedRedactions.length > 0;
+    const hasAnnotations = Boolean(options.bakeSignatures && unbakedAnnotations.length > 0);
     const longEdge = Math.max(page.width || 1, page.height || 1);
     const needsWork =
       hasRedactions ||
@@ -71,19 +74,12 @@ async function preFlattenPagesForWebKit(
       ctx.fillRect(0, 0, outW, outH);
       ctx.drawImage(bitmap, 0, 0, outW, outH);
 
-      if (page.redactions && page.redactions.length > 0) {
-        for (const rect of page.redactions) {
-          const rx = Math.max(0, Math.floor(rect.x * outW));
-          const ry = Math.max(0, Math.floor(rect.y * outH));
-          const rw = Math.max(1, Math.min(outW - rx, Math.ceil(rect.width * outW)));
-          const rh = Math.max(1, Math.min(outH - ry, Math.ceil(rect.height * outH)));
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(rx, ry, rw, rh);
-        }
+      if (unbakedRedactions.length > 0) {
+        drawRedactionRectsOnCanvas(ctx, unbakedRedactions, outW, outH);
       }
 
-      if (options.bakeSignatures && page.annotations && page.annotations.length > 0) {
-        for (const ann of page.annotations) {
+      if (options.bakeSignatures && unbakedAnnotations.length > 0) {
+        for (const ann of unbakedAnnotations) {
           const sigBlob = sigMap.get(ann.signatureId);
           if (!sigBlob) continue;
           const sigBmp = await createImageBitmap(sigBlob);

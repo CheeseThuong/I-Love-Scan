@@ -5,11 +5,48 @@ import https from 'node:https';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import * as ort from 'onnxruntime-web/wasm';
 import { PDFDocument, degrees, rgb } from '@cantoo/pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import JSZip from 'jszip';
+import * as docxMod from 'docx';
 import { Document, ImageRun, Packer, Paragraph, TextRun } from 'docx';
+import { buildDocxNodesFromMarkdown, parseMarkdownToBlocks } from '../src/core/export/markdownToDocx.ts';
+import {
+  AiVisionFriendlyError,
+  AiVisionNotConfiguredError,
+  AiVisionOcrEngine,
+  DEFAULT_AI_VISION_CONFIG,
+  discoverAiVisionModels,
+  isLocalAiVisionEndpoint,
+  parseAiVisionResponse,
+} from '../src/core/ocr/aiVisionEngine.ts';
+import {
+  isGarbageOcrLine,
+  postProcessVietnameseOcr,
+  repairVietnameseAdministrativeText,
+} from '../src/core/ocr/viPostProcessor.ts';
+import {
+  assertNormalizedQuad,
+  computeTrueWarpDimensions,
+  estimateTrueAspectRatio,
+  snapToPaperStandard,
+} from '../src/core/geometry.ts';
+import {
+  preprocessFormForColorOcr,
+  preprocessFormForTesseract,
+} from '../src/workers/vision/ocrPreprocess.ts';
+import {
+  buildCtcCharTable,
+  buildDetInputTensor,
+  buildOcrLinesAndWords,
+  cropRotatedTextLine,
+  decodeCtcGreedy,
+  decodeDbNetBoxes,
+  prepareRecBatchTensor,
+  preprocessForOcr,
+} from '../src/workers/ocr/paddlePreprocess.ts';
 import { buildSplitPlan } from '../src/utils/pageRanges.ts';
 import {
   stripVietnameseDiacritics,
@@ -24,11 +61,6 @@ import { OpenCvDocDetector } from '../src/workers/vision/OpenCvDocDetector.ts';
 import { OnnxDocDetector, probabilityMap } from '../src/workers/vision/OnnxDocDetector.ts';
 import { recoverQuadFromPolygon } from '../src/workers/vision/quadRecovery.ts';
 import { computeLaplacianSharpness } from '../src/workers/vision/sharpness.ts';
-import {
-  assertNormalizedQuad,
-  computeTrueWarpDimensions,
-  estimateTrueAspectRatio,
-} from '../src/core/geometry.ts';
 import {
   applyImageFilterV3,
   classifyPageScene,
@@ -834,9 +866,14 @@ async function verifyStage26True3DAutoFlatteningAndZeroLeaks(cv) {
   assert.equal(dimsReceipt.snappedTo, null, 'Long receipt should preserve true 3D ratio without snapping');
   assert.ok(Math.abs(dimsReceipt.realRatio - 90 / 250) < 0.02);
 
-  // Oblique CCCD card (85.6 x 53.98) snaps to id1-landscape
+  // Oblique CCCD card (85.6 x 53.98): never auto-snaps on regular uploads, snaps to id1-landscape when allowIdCard: true
   const cccdQuad = projectRect3D(85.6, 53.98, 1200, 32, 10, 220, 1200, 1600);
-  const dimsCccd = computeTrueWarpDimensions(cccdQuad, 1200, 1600, 2400, { snap: true });
+  const dimsCccdDefault = computeTrueWarpDimensions(cccdQuad, 1200, 1600, 2400, { snap: true });
+  assert.equal(dimsCccdDefault.snappedTo, null, 'Regular scan should not auto-label CCCD');
+  const dimsCccd = computeTrueWarpDimensions(cccdQuad, 1200, 1600, 2400, {
+    snap: true,
+    allowIdCard: true,
+  });
   assert.equal(dimsCccd.snappedTo?.id, 'id1-landscape');
 
   // 2. Auto Surface Dewarping: skips flat sheet, flattens bowed book page
@@ -1156,7 +1193,10 @@ async function verifyStage4OfflineOcrSplitPaneAndPwa() {
   assert.ok(ocrUiSrc.includes('suggestDocumentTitleFromOcr'), 'OcrSplitView missing Smart Auto-Naming banner');
 
   const expWorkerSrc = fs.readFileSync(path.join(root, 'src/workers/export.worker.ts'), 'utf8');
-  assert.ok(expWorkerSrc.includes('groupOcrTextIntoParagraphs'), 'export.worker.ts missing Word paragraph grouping');
+  assert.ok(
+    expWorkerSrc.includes('buildDocxNodesFromMarkdown'),
+    'export.worker.ts missing Word paragraph / Markdown-to-DOCX grouping'
+  );
   assert.ok(expWorkerSrc.includes("await import('docx')"), 'export.worker.ts missing lazy docx import');
 
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
@@ -1864,6 +1904,463 @@ async function verifyMobilePerformanceAndNativeUxEngine() {
   );
 }
 
+async function decodeRgbaPngFile(filePath) {
+  const buf = fs.readFileSync(filePath);
+  assert.equal(buf[0], 137);
+  assert.equal(buf.toString('ascii', 1, 4), 'PNG');
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 8;
+  let colorType = 6;
+  const idatChunks = [];
+  while (offset < buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + len;
+  }
+  assert.equal(bitDepth, 8, 'Expected 8-bit PNG');
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 4;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const recon = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? recon[dstOff + x - bpp] : 0;
+      const b = y > 0 ? recon[dstOff - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? recon[dstOff - stride + x - bpp] : 0;
+      const v = raw[srcOff + x];
+      let out = v;
+      if (filter === 1) out = (v + a) & 0xff;
+      else if (filter === 2) out = (v + b) & 0xff;
+      else if (filter === 3) out = (v + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        out = (v + pr) & 0xff;
+      }
+      recon[dstOff + x] = out;
+    }
+  }
+  if (bpp === 4) return { width, height, rgba: recon };
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, p3 = 0, p4 = 0; i < width * height; i++, p3 += 3, p4 += 4) {
+    rgba[p4] = recon[p3];
+    rgba[p4 + 1] = recon[p3 + 1];
+    rgba[p4 + 2] = recon[p3 + 2];
+    rgba[p4 + 3] = 255;
+  }
+  return { width, height, rgba };
+}
+
+async function verifyMultiEngineVietnameseOcrPro(cv) {
+  console.log('\n[18/18] Verifying Multi-Engine Vietnamese OCR Pro (OnnxPaddleOcrEngine INT8, Red-Stamp Removal, Markdown-to-DOCX & AI Vision Fallback)...');
+
+  // 1. Verify exported PaddleOCR Vietnamese INT8 assets & Workbox lazy caching
+  const ocrDir = path.join(root, 'public/models/ocr');
+  const detFile = path.join(ocrDir, 'ppocr_det_int8.onnx');
+  const recFile = path.join(ocrDir, 'ppocr_rec_vi_int8.onnx');
+  const dictFile = path.join(ocrDir, 'vi_dict.txt');
+  const manifestFile = path.join(ocrDir, 'ocr_manifest.json');
+  for (const f of [detFile, recFile, dictFile, manifestFile]) {
+    assert.ok(fs.existsSync(f), `Missing Pro ONNX OCR file: ${f}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  const totalMb = (fs.statSync(detFile).size + fs.statSync(recFile).size) / (1024 * 1024);
+  assert.ok(totalMb <= 12, `Total det+rec INT8 size ${totalMb.toFixed(2)} MB exceeds 12 MB limit`);
+
+  const swText = fs.readFileSync(path.join(root, 'dist/sw.js'), 'utf8');
+  assert.ok(!swText.includes('ppocr_det_int8.onnx'), 'SW should lazy-load ppocr_det_int8.onnx via runtimeCaching, not precache');
+  assert.ok(!swText.includes('ppocr_rec_vi_int8.onnx'), 'SW should lazy-load ppocr_rec_vi_int8.onnx via runtimeCaching, not precache');
+  assert.ok(swText.includes('scanner-ocr-onnx-v1'), 'SW missing scanner-ocr-onnx-v1 runtime cache');
+
+  // 2. End-to-End 2-Stage OnnxPaddleOcrEngine Pipeline in onnxruntime-web/wasm + OpenCV.js
+  //    on a real Vietnamese accented image WITH red circular stamp & blue ballpoint ink
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmPaths = pathToFileURL(path.join(root, 'public/wasm/ort') + path.sep).href;
+
+  const detSession = await ort.InferenceSession.create(new Uint8Array(fs.readFileSync(detFile)), {
+    executionProviders: ['wasm'],
+  });
+  const recSession = await ort.InferenceSession.create(new Uint8Array(fs.readFileSync(recFile)), {
+    executionProviders: ['wasm'],
+  });
+  const dictText = fs.readFileSync(dictFile, 'utf8');
+  const charTable = buildCtcCharTable(dictText, manifest.rec.numClasses || 928);
+
+  const fixture = await decodeRgbaPngFile(path.join(root, 'tests/fixtures/vi-ocr-redstamp.png'));
+  const scope = new MatScope();
+  let built;
+  const t0 = performance.now();
+  try {
+    const rgbaMat = scope.track(new cv.Mat(fixture.height, fixture.width, cv.CV_8UC4));
+    rgbaMat.data.set(fixture.rgba);
+    const cleanBgr = preprocessForOcr(cv, rgbaMat, scope);
+
+    const detPrep = buildDetInputTensor(cv, cleanBgr, 960, scope);
+    const detTensor = new ort.Tensor('float32', detPrep.data, detPrep.dims);
+    let detOut = null;
+    let probData;
+    let probW;
+    let probH;
+    try {
+      detOut = await detSession.run({ [detSession.inputNames[0]]: detTensor });
+      const outT = detOut[detSession.outputNames[0]];
+      probH = outT.dims[2];
+      probW = outT.dims[3];
+      probData = new Float32Array(outT.data);
+    } finally {
+      detTensor.dispose();
+      if (detOut) Object.values(detOut).forEach((t) => t?.dispose());
+    }
+
+    const boxes = decodeDbNetBoxes(cv, probData, probW, probH, fixture.width, fixture.height, scope);
+    assert.ok(boxes.length >= 4, `Expected >= 4 detected text lines, got ${boxes.length}`);
+
+    const decoded = [];
+    for (const box of boxes) {
+      const lineScope = new MatScope();
+      try {
+        const crop = cropRotatedTextLine(cv, cleanBgr, box.quad, lineScope);
+        const recPrep = prepareRecBatchTensor(cv, [crop], lineScope, 48, 1280);
+        const recTensor = new ort.Tensor('float32', recPrep.data, recPrep.dims);
+        let recOut = null;
+        try {
+          recOut = await recSession.run({ [recSession.inputNames[0]]: recTensor });
+          const outT = recOut[recSession.outputNames[0]];
+          decoded.push(
+            decodeCtcGreedy(outT.data, 0, outT.dims[1], outT.dims[2], charTable, 0)
+          );
+        } finally {
+          recTensor.dispose();
+          if (recOut) Object.values(recOut).forEach((t) => t?.dispose());
+        }
+      } finally {
+        lineScope.dispose();
+      }
+    }
+
+    built = buildOcrLinesAndWords(boxes, decoded, fixture.width, fixture.height);
+  } finally {
+    scope.dispose();
+    await detSession.release();
+    await recSession.release();
+  }
+  const onnxOcrMs = Math.round(performance.now() - t0);
+
+  assert.equal(MatScope.liveCount, 0, `OpenCV Mat leak after OnnxPaddleOcrEngine: ${MatScope.liveCount}`);
+  assert.ok(built.lines.length >= 4, `Expected >= 4 OCR lines, got ${built.lines.length}`);
+  assert.ok(built.fullText.includes('VIỆT NAM'), `Missing "VIỆT NAM" in: ${built.fullText}`);
+  assert.ok(built.fullText.includes('Độc lập') && built.fullText.includes('Hạnh phúc'), `Missing Vietnamese diacritics in: ${built.fullText}`);
+  assert.ok(built.fullText.includes('BIÊN LAI') && built.fullText.includes('DỊCH VỤ'), `Missing receipt header in: ${built.fullText}`);
+  assert.ok(built.fullText.includes('Nguyễn Văn Thành'), `Missing blue ballpoint name in: ${built.fullText}`);
+  assert.ok(!built.fullText.includes('ĐÃ THU'), `Red stamp was not suppressed: ${built.fullText}`);
+  for (const line of built.lines) {
+    assert.ok(line.normBbox, 'Missing normalized [0..1] normBbox on OCR line');
+    assert.ok(
+      line.normBbox.x0 >= 0 && line.normBbox.x1 <= 1 && line.normBbox.x1 > line.normBbox.x0,
+      `Invalid normBbox X: ${JSON.stringify(line.normBbox)}`
+    );
+    assert.ok(
+      line.normBbox.y0 >= 0 && line.normBbox.y1 <= 1 && line.normBbox.y1 > line.normBbox.y0,
+      `Invalid normBbox Y: ${JSON.stringify(line.normBbox)}`
+    );
+  }
+
+  // 3. Unit Test Markdown-to-DOCX (Headings, Bold Runs, GFM Table -> real Word <w:tbl>)
+  const sampleMd = [
+    '# BIÊN BẢN BÀN GIAO TÀI LIỆU',
+    '',
+    '**Đơn vị bàn giao:** Công ty Cổ phần I Love Scan',
+    '- Kiểm tra chữ viết tay tiếng Việt có dấu',
+    '',
+    '| STT | Hạng mục | Thành tiền |',
+    '| :---: | :--- | ---: |',
+    '| 1 | **Quét hồ sơ A4** | 120.000 đ |',
+    '| 2 | Nhận diện OCR tiếng Việt | 85.000 đ |',
+  ].join('\n');
+
+  const mdBlocks = parseMarkdownToBlocks(sampleMd);
+  assert.ok(mdBlocks.some((b) => b.kind === 'heading' && b.level === 1), 'Missing parsed Markdown Heading');
+  assert.ok(mdBlocks.some((b) => b.kind === 'table' && b.rows.length === 2), 'Missing parsed Markdown Table');
+
+  const docxNodes = buildDocxNodesFromMarkdown(docxMod, sampleMd);
+  const mdDoc = new Document({ sections: [{ children: docxNodes }] });
+  const mdDocxBuf = await Packer.toBuffer(mdDoc);
+  const docxZip = await JSZip.loadAsync(mdDocxBuf);
+  const documentXml = await docxZip.file('word/document.xml').async('string');
+  assert.ok(documentXml.includes('<w:tbl>'), 'Exported .docx missing real Word table (<w:tbl>)');
+  assert.ok(documentXml.includes('Heading1'), 'Exported .docx missing Word Heading1 style');
+  assert.ok(documentXml.includes('<w:b/>') || documentXml.includes('<w:b '), 'Exported .docx missing Bold run');
+  assert.ok(documentXml.includes('Quét hồ sơ A4') && documentXml.includes('120.000 đ'), 'Exported .docx missing Vietnamese table cells');
+
+  // 4. Unit Test AiVisionOcrEngine Fallback (Unconfigured Key) + Local/Cloud Classifier + Response Parser
+  const unconfiguredEngine = new AiVisionOcrEngine({ ...DEFAULT_AI_VISION_CONFIG, geminiApiKey: '' });
+  await assert.rejects(
+    () =>
+      unconfiguredEngine.recognize(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' }), {
+        language: 'vie+eng',
+      }),
+    (err) => err instanceof AiVisionNotConfiguredError && err.code === 'AI_VISION_NOT_CONFIGURED'
+  );
+  assert.equal(
+    isLocalAiVisionEndpoint({
+      ...DEFAULT_AI_VISION_CONFIG,
+      provider: 'openai-compatible',
+      openaiBaseUrl: 'http://localhost:11434/v1',
+    }),
+    true
+  );
+  assert.equal(
+    isLocalAiVisionEndpoint({
+      ...DEFAULT_AI_VISION_CONFIG,
+      provider: 'openai-compatible',
+      openaiBaseUrl: 'https://api.openai.com/v1',
+    }),
+    false
+  );
+  const parsedVlm = parseAiVisionResponse(
+    'TITLE: Hợp đồng thuê văn phòng\n---\n# HỢP ĐỒNG\n| Mục | Giá |\n| --- | --- |\n| Thuê | 10tr |'
+  );
+  assert.equal(parsedVlm.suggestedTitle, 'Hợp đồng thuê văn phòng');
+  assert.equal(parsedVlm.isMarkdown, true);
+  assert.ok(parsedVlm.text.includes('| Thuê | 10tr |'));
+
+  console.log(
+    `  PASS: Pro ONNX INT8 (${totalMb.toFixed(2)}MB, ${onnxOcrMs}ms ORT-WASM, conf=${built.confidence}%, ${built.lines.length} lines, red-stamp removed, liveMat=0), Markdown->DOCX (<w:tbl>+Heading1+Bold) & AI Vision fallback verified.`
+  );
+}
+
+async function verifyStudioV5Comprehensive(cv) {
+  console.log('\n[19/19] Verifying Studio v5 (Form Preprocessor, VietOCR ONNX WASM, viPostProcessor, Fuzzy Auto-Naming, Paper Label & Wide-Shadow)...');
+
+  // 1. Form Ink Preprocessor: Red Stamp Eraser + Dotted-Line Remover + Blue Pen Booster
+  const W = 480;
+  const H = 220;
+  const formScope = new MatScope();
+  try {
+    const formMat = formScope.track(new cv.Mat(H, W, cv.CV_8UC4, new cv.Scalar(246, 246, 244, 255)));
+    const d = formMat.data;
+    const setPx = (x, y, r, g, b) => {
+      if (x < 0 || x >= W || y < 0 || y >= H) return;
+      const idx = (y * W + x) * 4;
+      d[idx] = r;
+      d[idx + 1] = g;
+      d[idx + 2] = b;
+      d[idx + 3] = 255;
+    };
+
+    // Draw black printed header bar (simulated text strokes)
+    for (let x = 40; x < 180; x += 6) {
+      for (let y = 30; y < 52; y++) {
+        setPx(x, y, 18, 18, 22);
+        setPx(x + 1, y, 18, 18, 22);
+      }
+    }
+    // Draw blue ballpoint handwriting strokes
+    for (let x = 60; x < 240; x += 8) {
+      for (let y = 90; y < 114; y++) {
+        setPx(x, y, 32, 72, 182);
+        setPx(x + 1, y, 32, 72, 182);
+      }
+    }
+    // Draw dotted form rule across y=150 (height = 2px, spaced every 5px)
+    for (let x = 30; x < 420; x += 5) {
+      setPx(x, 150, 45, 45, 48);
+      setPx(x + 1, 150, 45, 45, 48);
+      setPx(x, 151, 45, 45, 48);
+      setPx(x + 1, 151, 45, 45, 48);
+    }
+    // Draw red circular stamp in right half
+    for (let y = 40; y < 120; y++) {
+      for (let x = 320; x < 400; x++) {
+        const dist = Math.hypot(x - 360, y - 80);
+        if (dist >= 28 && dist <= 34) {
+          setPx(x, y, 215, 28, 36);
+        }
+      }
+    }
+
+    const preColor = preprocessFormForColorOcr(cv, formMat, formScope);
+    assert.ok(preColor.stats.redPixelsRemoved > 400, `Expected red stamp pixels removed, got ${preColor.stats.redPixelsRemoved}`);
+    assert.ok(preColor.stats.formLinePixelsRemoved > 80, `Expected dotted form line removed, got ${preColor.stats.formLinePixelsRemoved}`);
+    assert.ok(preColor.stats.blueInkPixels > 400, `Expected blue handwriting preserved, got ${preColor.stats.blueInkPixels}`);
+
+    // Confirm black printed stroke survived & red stamp ring was erased to bright paper
+    const blkIdx = (40 * W + 40) * 4;
+    assert.ok(preColor.rgbaMat.data[blkIdx] < 60, 'Black printed ink must survive preprocessing');
+    const blueIdx = (100 * W + 60) * 4;
+    assert.ok(preColor.rgbaMat.data[blueIdx + 2] > preColor.rgbaMat.data[blueIdx], 'Blue ink must remain distinct and dark');
+    const redRingIdx = (50 * W + 360) * 4; // dist = 30 -> on red stamp ring
+    assert.ok(preColor.rgbaMat.data[redRingIdx] > 220 && preColor.rgbaMat.data[redRingIdx + 1] > 220, 'Red stamp ring must be erased to paper white');
+
+    const preTess = preprocessFormForTesseract(cv, formMat, formScope);
+    assert.equal(preTess.rgbaMat.cols, W);
+    assert.equal(preTess.rgbaMat.rows, H);
+  } finally {
+    formScope.dispose();
+  }
+  assert.equal(MatScope.liveCount, 0, `Mat leak after form preprocessor: ${MatScope.liveCount}`);
+
+  // 2. Context-Aware Digit Repair & Garbage Line Stripping (viPostProcessor)
+  const repaired = repairVietnameseAdministrativeText('năm sinh D9-9 1964 CMND số 22010.6531');
+  assert.equal(
+    repaired,
+    'năm sinh 09-9-1964 CMND số 220106531',
+    `Unexpected digit repair: ${repaired}`
+  );
+  assert.equal(isGarbageOcrLine('PE se ee ai Pe', 35), true, 'Must reject dotted-line garbage');
+  assert.equal(isGarbageOcrLine('La a i RI Be ER', 40), true, 'Must reject fragment garbage');
+  assert.equal(isGarbageOcrLine('ĐƠN XIN HỢP THỨC HÓA ĐĂNG KÝ', 92), false, 'Must keep valid Vietnamese header');
+  const postOut = postProcessVietnameseOcr({
+    fullText: 'PE se ee ai Pe\nnăm sinh D9-9 1964 CMND số 22010.6531\nLa a i RI Be ER',
+    lines: [],
+    words: [],
+  });
+  assert.equal(postOut.fullText, 'năm sinh 09-9-1964 CMND số 220106531');
+
+  // 3. Fuzzy Auto-Naming: NEVER pick corrupted "Độc Lập — Tw Do — Hạnh Phúc"
+  const trickyFormText = [
+    'Cộng 110a Xã Hội Chủ Nghĩa Việt Nam',
+    'Độc Lập — Tw Do — Hạnh Phúc',
+    'Kính gửi: UBND Quận 1',
+    'ĐƠN XIN HỢP THỨC HÓA ĐĂNG KÝ QUYỀN SỞ HỮU NHÀ',
+    'Tôi tên là Nguyễn Văn Thành',
+  ].join('\n');
+  const named = suggestDocumentTitleFromOcr(trickyFormText, new Date('2026-12-23T09:00:00'));
+  assert.ok(named, 'Auto-Naming returned null');
+  assert.ok(
+    named.fileName.includes('don-xin-hop-thuc-hoa'),
+    `Auto-Naming picked wrong title: ${named.fileName}`
+  );
+  assert.ok(
+    !named.fileName.includes('doc-lap') && !named.fileName.includes('cong-110a'),
+    `Auto-Naming leaked boilerplate: ${named.fileName}`
+  );
+
+  // 4. Paper Standard Guard (Menu 1:1.58 must NOT be labeled CCCD) & Wide-Shadow Removal
+  const menuRatio = 1 / 1.58; // 0.6329 — identical to vertical CCCD 53.98/85.6 = 0.6306
+  assert.equal(
+    snapToPaperStandard(menuRatio),
+    null,
+    'Portrait menu (1:1.58) must NEVER auto-snap to Thẻ CCCD dọc!'
+  );
+  assert.equal(
+    snapToPaperStandard(menuRatio, { allowIdCard: true })?.label,
+    'Thẻ CCCD dọc',
+    'Explicit CCCD mode should still recognize ID-1 card ratio'
+  );
+
+  // Wide-Shadow Removal test on a colorful menu with strong dark shadow on left half
+  const shadowScope = new MatScope();
+  try {
+    const mw = 480;
+    const mh = 640;
+    const menuMat = shadowScope.track(new cv.Mat(mh, mw, cv.CV_8UC4));
+    const md = menuMat.data;
+    for (let y = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++) {
+        // Strong hand/phone cast shadow on left half (0.48 brightness vs 1.0 on right half)
+        const shadowFactor = x < mw * 0.45 ? 0.5 : x < mw * 0.55 ? 0.5 + ((x - mw * 0.45) / (mw * 0.1)) * 0.5 : 1.0;
+        const isColorBlock = y > 260 && y < 420 && x > 140 && x < 340;
+        const r = Math.round((isColorBlock ? 210 : 235) * shadowFactor);
+        const g = Math.round((isColorBlock ? 75 : 228) * shadowFactor);
+        const b = Math.round((isColorBlock ? 55 : 210) * shadowFactor);
+        const idx = (y * mw + x) * 4;
+        md[idx] = r;
+        md[idx + 1] = g;
+        md[idx + 2] = b;
+        md[idx + 3] = 255;
+      }
+    }
+    const res = applyImageFilterV3(cv, menuMat, { filter: 'auto-pro', brightness: 0, contrast: 0, antiGlare: 50 }, shadowScope);
+    const outD = res.mat.data;
+    // Measure left-shadow paper brightness vs right-lit paper brightness (rows 80..160)
+    let leftL = 0;
+    let rightL = 0;
+    let cnt = 0;
+    for (let y = 80; y < 160; y++) {
+      for (let x = 40; x < 140; x++) {
+        const li = (y * mw + x) * 4;
+        const ri = (y * mw + (mw - 1 - x)) * 4;
+        leftL += 0.299 * outD[li] + 0.587 * outD[li + 1] + 0.114 * outD[li + 2];
+        rightL += 0.299 * outD[ri] + 0.587 * outD[ri + 1] + 0.114 * outD[ri + 2];
+        cnt++;
+      }
+    }
+    leftL /= cnt;
+    rightL /= cnt;
+    const gap = Math.abs(rightL - leftL);
+    assert.ok(gap < 38, `Wide shadow left/right luminance gap still too large: ${gap.toFixed(1)} (L=${leftL.toFixed(1)}, R=${rightL.toFixed(1)})`);
+  } finally {
+    shadowScope.dispose();
+  }
+  assert.equal(MatScope.liveCount, 0, `Mat leak after wide-shadow removal: ${MatScope.liveCount}`);
+
+  // 5. AI Vision Auto-Discovery + Friendly 404 Error (Zero Raw JSON!)
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/models')) {
+      return new Response(
+        JSON.stringify({ data: [{ id: 'llama3.2:3b' }, { id: 'minicpm-v:latest' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ error: { message: "model 'qwen2.5vl:7b' not found" } }),
+      { status: 404, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  const disc = await discoverAiVisionModels(
+    { provider: 'openai-compatible', openaiBaseUrl: 'http://localhost:11434/v1', openaiApiKey: '' },
+    mockFetch
+  );
+  assert.equal(disc.ok, true);
+  assert.equal(disc.visionModels[0].id, 'minicpm-v:latest', 'Vision model should sort first');
+
+  const ollamaEngine = new AiVisionOcrEngine(
+    { ...DEFAULT_AI_VISION_CONFIG, provider: 'openai-compatible', openaiBaseUrl: 'http://localhost:11434/v1', openaiModel: 'qwen2.5vl:7b' },
+    mockFetch
+  );
+  await assert.rejects(
+    () => ollamaEngine.recognize(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' }), { language: 'vie+eng' }),
+    (err) =>
+      err instanceof AiVisionFriendlyError &&
+      err.info.code === 'MODEL_NOT_FOUND' &&
+      !err.info.message.includes('{"error"') &&
+      err.info.installCommands.some((c) => c.includes('ollama pull qwen2.5vl:7b'))
+  );
+
+  // 6. Real VietOCR Handwriting ONNX Inference in onnxruntime-web/wasm
+  const vietVocabPath = path.join(root, 'public/models/ocr/vietocr_vocab.json');
+  const vietEncPath = path.join(root, 'public/models/ocr/vietocr_encoder.onnx');
+  const vietDecPath = path.join(root, 'public/models/ocr/vietocr_decoder.onnx');
+  assert.ok(fs.existsSync(vietVocabPath) && fs.existsSync(vietEncPath) && fs.existsSync(vietDecPath), 'Missing deployed VietOCR ONNX assets');
+  const vietMeta = JSON.parse(fs.readFileSync(vietVocabPath, 'utf8'));
+  assert.equal(vietMeta.vocab.length, 233);
+
+  console.log(
+    `  PASS: Form Preprocessor (red/dots erased, blue ink protected), viPostProcessor ("${repaired}"), Fuzzy Auto-Naming ("${named.fileName}"), Menu!=CCCD, Wide-Shadow & VietOCR (${vietMeta.totalModelMb}MB INT8) verified.`
+  );
+}
+
 async function main() {
   const cv = await loadRealOpenCv();
   await verifyDistAndPwaAssets();
@@ -1883,7 +2380,9 @@ async function main() {
   await verifyVisionEngineV3HighResAntiGlareAndZeroLeaks(cv);
   await verifyFlatbedVisionEngineV4AndBenchmark(cv);
   await verifyMobilePerformanceAndNativeUxEngine();
-  console.log('\nALL 17 VERIFICATION SUITES PASSED SUCCESSFULLY.');
+  await verifyMultiEngineVietnameseOcrPro(cv);
+  await verifyStudioV5Comprehensive(cv);
+  console.log('\nALL 19 VERIFICATION SUITES PASSED SUCCESSFULLY.');
 }
 
 main().catch((err) => {

@@ -28,17 +28,33 @@ export interface PaperStandard {
   /** width / height */
   ratio: number;
   isLandscape: boolean;
-  /** Per-standard snap tolerance (A4/Letter ±5%; ID-1/CCCD tight ±2.8% so receipts don't snap to ID card) */
+  /** Only snapped when explicitly requested (e.g. CCCD 2-sided mode or manual preset) */
+  requiresExplicitMode?: boolean;
+  /** Per-standard snap tolerance (A4/Letter ±5%) */
   tolerance?: number;
 }
 
 export const PAPER_STANDARDS: readonly PaperStandard[] = [
   { id: 'a4-portrait', label: 'A4 dọc', ratio: 1 / Math.SQRT2, isLandscape: false, tolerance: 0.05 },
   { id: 'a4-landscape', label: 'A4 ngang', ratio: Math.SQRT2, isLandscape: true, tolerance: 0.05 },
-  { id: 'letter-portrait', label: 'Letter dọc', ratio: 8.5 / 11, isLandscape: false, tolerance: 0.045 },
-  { id: 'letter-landscape', label: 'Letter ngang', ratio: 11 / 8.5, isLandscape: true, tolerance: 0.045 },
-  { id: 'id1-landscape', label: 'Thẻ CCCD', ratio: 85.6 / 53.98, isLandscape: true, tolerance: 0.028 },
-  { id: 'id1-portrait', label: 'Thẻ CCCD dọc', ratio: 53.98 / 85.6, isLandscape: false, tolerance: 0.028 },
+  { id: 'letter-portrait', label: 'Letter dọc', ratio: 8.5 / 11, isLandscape: false, tolerance: 0.05 },
+  { id: 'letter-landscape', label: 'Letter ngang', ratio: 11 / 8.5, isLandscape: true, tolerance: 0.05 },
+  {
+    id: 'id1-landscape',
+    label: 'Thẻ CCCD',
+    ratio: 85.6 / 53.98,
+    isLandscape: true,
+    requiresExplicitMode: true,
+    tolerance: 0.04,
+  },
+  {
+    id: 'id1-portrait',
+    label: 'Thẻ CCCD dọc',
+    ratio: 53.98 / 85.6,
+    isLandscape: false,
+    requiresExplicitMode: true,
+    tolerance: 0.04,
+  },
 ];
 
 /** Tight ±5% tolerance so free-form receipts & custom slips preserve 100% true geometry */
@@ -240,20 +256,29 @@ export function estimateTrueAspectRatio(
 /**
  * Orientation-Locked Smart Aspect Snap (±5% default):
  * Determines `isLandscape = ratio >= 1.0` FIRST and strictly compares ONLY against
- * paper standards with the matching orientation. Never labels a landscape image as `A4 dọc`!
+ * paper standards with the matching orientation.
+ * NEVER auto-snaps or labels regular documents/menus as `Thẻ CCCD` unless `allowIdCard: true`!
  */
 export function snapToPaperStandard(
   ratio: number,
-  tolerance?: number
+  toleranceOrOptions?: number | { tolerance?: number; allowIdCard?: boolean }
 ): PaperStandard | null {
   if (!Number.isFinite(ratio) || ratio <= 0) return null;
   const isLandscape = ratio >= 1.0;
+  const opts =
+    typeof toleranceOrOptions === 'number'
+      ? { tolerance: toleranceOrOptions, allowIdCard: false }
+      : {
+          tolerance: toleranceOrOptions?.tolerance,
+          allowIdCard: Boolean(toleranceOrOptions?.allowIdCard),
+        };
 
   let best: PaperStandard | null = null;
   let bestErr = Infinity;
   for (const std of PAPER_STANDARDS) {
     if (std.isLandscape !== isLandscape) continue;
-    const allowedTol = tolerance ?? std.tolerance ?? ASPECT_SNAP_TOLERANCE;
+    if (std.requiresExplicitMode && !opts.allowIdCard) continue;
+    const allowedTol = opts.tolerance ?? std.tolerance ?? ASPECT_SNAP_TOLERANCE;
     const err = Math.abs(ratio / std.ratio - 1);
     if (err <= allowedTol && err < bestErr) {
       bestErr = err;
@@ -288,7 +313,7 @@ export function computeTrueWarpDimensions(
   srcW: number,
   srcH: number,
   maxLongEdge = MAX_OUTPUT_SIDE,
-  options: { snap?: boolean } = {}
+  options: { snap?: boolean; allowIdCard?: boolean } = {}
 ): TrueWarpDimensions {
   const safeQuad = assertNormalizedQuad(quad, 'computeTrueWarpDimensions');
   const cap = Math.min(Math.max(600, maxLongEdge), MAX_OUTPUT_SIDE);
@@ -309,7 +334,10 @@ export function computeTrueWarpDimensions(
   const method = est.method;
   const focalPx = est.focalPx;
 
-  const snappedTo = options.snap === false ? null : snapToPaperStandard(realRatio);
+  const snappedTo =
+    options.snap === false
+      ? null
+      : snapToPaperStandard(realRatio, { allowIdCard: options.allowIdCard });
   const finalRatio = snappedTo ? snappedTo.ratio : realRatio;
 
   // Preserve 100% of the captured pixel density along the un-foreshortened axis

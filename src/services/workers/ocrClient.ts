@@ -1,8 +1,53 @@
 import { getDeviceProfile } from '../../core/deviceProfile';
 import type { OcrLanguage } from '../../types/scanner';
-import type { OcrMessage, OcrRequest, OcrStage } from '../../types/workers';
+import type {
+  OcrMessage,
+  OcrRequest,
+  OcrStage,
+  TransferableImage,
+} from '../../types/workers';
+import { releaseCanvas } from '../../utils/canvasMemory';
 import { TaskQueue } from '../../utils/serialQueue';
 import type { OcrRecognizeOutput } from '../ocr/IOcrEngine';
+
+function supportsWorkerOffscreenCanvas(): boolean {
+  return typeof OffscreenCanvas !== 'undefined';
+}
+
+async function decodeBlobToRawRgba(blob: Blob): Promise<TransferableImage> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Không thể giải mã ảnh cho OCR trên WebKit.'));
+      el.src = url;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Không thể khởi tạo Canvas 2D cho OCR.');
+      ctx.drawImage(img, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const copy = new Uint8ClampedArray(imageData.data.byteLength);
+      copy.set(imageData.data);
+      return {
+        buffer: copy.buffer,
+        mimeType: 'application/octet-stream',
+        rawWidth: w,
+        rawHeight: h,
+      };
+    } finally {
+      releaseCanvas(canvas);
+    }
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 export interface OcrProgressUpdate {
   stage: OcrStage;
@@ -19,6 +64,7 @@ export interface OcrProgressCallback {
 
 export interface OcrClientRecognizeOptions {
   autoOrient?: boolean;
+  enableHandwritingVietOcr?: boolean;
   engine?: 'tesseract' | 'paddle-onnx';
   onProgress?: OcrProgressCallback;
 }
@@ -113,8 +159,14 @@ class OcrWorkerClient {
     language: OcrLanguage,
     options?: OcrClientRecognizeOptions
   ): Promise<OcrRecognizeOutput> {
-    return this.queue.enqueue(() => {
+    return this.queue.enqueue(async () => {
       const id = `ocr_${++this.seq}`;
+      const profile = getDeviceProfile();
+      const engine = options?.engine ?? 'tesseract';
+      const rawImage =
+        engine === 'paddle-onnx' && !supportsWorkerOffscreenCanvas()
+          ? await decodeBlobToRawRgba(blob)
+          : undefined;
       const worker = this.getWorker();
 
       return new Promise<OcrRecognizeOutput>((resolve, reject) => {
@@ -130,10 +182,18 @@ class OcrWorkerClient {
             blob,
             language,
             autoOrient: options?.autoOrient ?? true,
-            engine: options?.engine ?? 'tesseract',
+            enableHandwritingVietOcr: options?.enableHandwritingVietOcr ?? true,
+            engine,
+            isMobile: profile.isMobile,
+            wasmThreads: profile.wasmThreads,
+            rawImage,
           },
         };
-        worker.postMessage(req);
+        if (rawImage) {
+          worker.postMessage(req, [rawImage.buffer]);
+        } else {
+          worker.postMessage(req);
+        }
       });
     });
   }

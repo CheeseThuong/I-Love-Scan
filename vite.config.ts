@@ -44,11 +44,11 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
-        // Precache App Shell, JS/CSS, Vietnamese TTF font, WASM engines & ONNX model.
-        // OCR traineddata packs (*.traineddata.gz) are intentionally excluded here and
-        // lazy-cached via Runtime Caching (`scanner-ocr-tessdata-v1`) on first OCR activation.
+        // Precache App Shell, JS/CSS, Vietnamese TTF font, WASM engines & core corner ONNX models.
+        // OCR traineddata packs (tessdata/**) and Pro ONNX OCR models (models/ocr/**) are
+        // intentionally excluded here and lazy-cached via CacheFirst Runtime Caching on first use.
         globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,ttf,woff2,wasm,onnx,json}'],
-        globIgnores: ['tessdata/**'],
+        globIgnores: ['tessdata/**', 'models/ocr/**'],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
@@ -60,6 +60,20 @@ export default defineConfig({
               cacheName: 'scanner-ocr-tessdata-v1',
               expiration: {
                 maxEntries: 12,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+          {
+            urlPattern: /\/models\/ocr\/.*$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'scanner-ocr-onnx-v1',
+              expiration: {
+                maxEntries: 16,
                 maxAgeSeconds: 60 * 60 * 24 * 365,
               },
               cacheableResponse: {

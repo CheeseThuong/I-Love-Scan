@@ -351,7 +351,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                         {formatBytes(report.ocrCacheBytes)}
                       </div>
                       <div className="text-[10px] text-zinc-400">
-                        {report.ocrPacks.filter((p) => p.cached).length}/2 gói đã lưu
+                        {report.ocrPacks.filter((p) => p.cached).length}/{report.ocrPacks.length} gói đã lưu
                       </div>
                     </div>
                   </div>

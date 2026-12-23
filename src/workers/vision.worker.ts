@@ -625,7 +625,7 @@ async function warpAndEnhanceSource(
       scope
     );
 
-    // 2. Vectorized Flatbed White Paper + Vivid Ink/Stamp Protection Engine v4
+    // 2. Vectorized Flatbed White Paper + Vivid Ink/Stamp Protection Engine v4/v5
     const tFilterStart = performance.now();
     const filterRes = applyImageFilterV3(
       cv,
@@ -635,8 +635,32 @@ async function warpAndEnhanceSource(
     );
     const filterMs = Math.round(performance.now() - tFilterStart);
 
+    // 3. Smart Low-Res Preview Guard (< 500px): gentle 2x Lanczos upscale + soft anti-aliasing
+    //    so tiny uploaded thumbnails are readable on large screens while preserving originalWidth/Height
+    let finalMat = filterRes.mat;
+    let lowResUpscaled = false;
+    if (Math.max(finalMat.cols, finalMat.rows) < 500) {
+      lowResUpscaled = true;
+      const upW = Math.min(1000, finalMat.cols * 2);
+      const upH = Math.min(1000, finalMat.rows * 2);
+      const upscaled = scope.track(new cv.Mat());
+      cv.resize(
+        finalMat,
+        upscaled,
+        new cv.Size(upW, upH),
+        0,
+        0,
+        cv.INTER_LANCZOS4 ?? cv.INTER_CUBIC
+      );
+      const soft = scope.track(new cv.Mat());
+      cv.GaussianBlur(upscaled, soft, new cv.Size(3, 3), 0.55);
+      const blended = scope.track(new cv.Mat());
+      cv.addWeighted(upscaled, 0.78, soft, 0.22, 0, blended);
+      finalMat = blended;
+    }
+
     const { processedImage, thumbnailImage, width, height } =
-      await rgbaMatToTransferables(cv, filterRes.mat, outputFormat, outputQuality);
+      await rgbaMatToTransferables(cv, finalMat, outputFormat, outputQuality);
 
     const totalMs = Math.round(performance.now() - start);
     const rectification: RectificationReport = {
@@ -656,6 +680,7 @@ async function warpAndEnhanceSource(
       borderTrimmed: geoRes.borderTrimmed,
       resolutionGuardTriggered: geoRes.resolutionGuardTriggered,
       singlePassRemap: true,
+      lowResUpscaled,
       timings: {
         detectMs,
         deskewMs: geoRes.deskewMs,

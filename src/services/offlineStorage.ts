@@ -6,9 +6,10 @@ import type {
 } from '../types/scanner';
 
 export const OCR_TESSDATA_CACHE_NAME = 'scanner-ocr-tessdata-v1';
+export const OCR_ONNX_CACHE_NAME = 'scanner-ocr-onnx-v1';
 
 export interface OcrPackCacheStatus {
-  code: 'vie' | 'eng';
+  code: 'vie' | 'eng' | 'paddle-onnx';
   label: string;
   cached: boolean;
   bytes: number;
@@ -103,6 +104,7 @@ export async function getDetailedStorageReport(): Promise<OfflineStorageReport> 
   const ocrPacks: OcrPackCacheStatus[] = [
     { code: 'vie', label: 'Tiếng Việt (vie.traineddata.gz)', cached: false, bytes: 0 },
     { code: 'eng', label: 'English (eng.traineddata.gz)', cached: false, bytes: 0 },
+    { code: 'paddle-onnx', label: 'Pro ONNX Tiếng Việt (det + rec INT8)', cached: false, bytes: 0 },
   ];
 
   const cacheNames: Array<{ name: string; entries: number; bytes: number }> = [];
@@ -124,16 +126,22 @@ export async function getDetailedStorageReport(): Promise<OfflineStorageReport> 
 
         if (name === OCR_TESSDATA_CACHE_NAME || req.url.includes('/tessdata/')) {
           for (const pack of ocrPacks) {
-            if (req.url.includes(`${pack.code}.traineddata.gz`)) {
+            if (pack.code !== 'paddle-onnx' && req.url.includes(`${pack.code}.traineddata.gz`)) {
               pack.cached = true;
               pack.bytes = sz;
             }
+          }
+        } else if (name === OCR_ONNX_CACHE_NAME || req.url.includes('/models/ocr/')) {
+          const onnxPack = ocrPacks.find((p) => p.code === 'paddle-onnx');
+          if (onnxPack) {
+            onnxPack.cached = true;
+            onnxPack.bytes += sz;
           }
         }
       }
 
       cacheNames.push({ name, entries: reqs.length, bytes: bucketBytes });
-      if (name === OCR_TESSDATA_CACHE_NAME) {
+      if (name === OCR_TESSDATA_CACHE_NAME || name === OCR_ONNX_CACHE_NAME) {
         ocrCacheBytes += bucketBytes;
       } else {
         appCacheBytes += bucketBytes;
@@ -174,12 +182,16 @@ export async function clearExportHistoryCache(): Promise<{
 }
 
 /**
- * Clears lazy-loaded OCR language packs (`scanner-ocr-tessdata-v1`).
+ * Clears lazy-loaded OCR language packs (`scanner-ocr-tessdata-v1` & `scanner-ocr-onnx-v1`).
  * Packs will automatically re-download and cache on the next OCR run.
  */
 export async function clearOcrLanguageCache(): Promise<boolean> {
   if (typeof caches === 'undefined') return false;
-  return caches.delete(OCR_TESSDATA_CACHE_NAME);
+  const [delTess, delOnnx] = await Promise.all([
+    caches.delete(OCR_TESSDATA_CACHE_NAME),
+    caches.delete(OCR_ONNX_CACHE_NAME),
+  ]);
+  return delTess || delOnnx;
 }
 
 function extForMime(mime: string): string {

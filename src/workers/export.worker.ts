@@ -22,6 +22,9 @@ import type {
 import { sanitizeFileName } from '../utils/format';
 import { buildSplitPlan } from '../utils/pageRanges';
 
+import { buildDocxNodesFromMarkdown } from '../core/export/markdownToDocx';
+import { drawRedactionRectsOnCanvas } from '../utils/flattenAnnotations';
+
 declare const self: DedicatedWorkerGlobalScope;
 
 let cachedRobotoBytes: Uint8Array | null = null;
@@ -192,8 +195,10 @@ async function renderFlattenedPage(params: {
   height: number;
 }> {
   const { page, signatureMap, maxLongEdge, mimeType, quality, bakeSignatures } = params;
-  const hasRedactions = Boolean(page.redactions && page.redactions.length > 0);
-  const hasAnnotations = Boolean(bakeSignatures && page.annotations && page.annotations.length > 0);
+  const unbakedRedactions = (page.redactions ?? []).filter((r) => !r.baked);
+  const unbakedAnnotations = (page.annotations ?? []).filter((a) => !a.baked);
+  const hasRedactions = unbakedRedactions.length > 0;
+  const hasAnnotations = Boolean(bakeSignatures && unbakedAnnotations.length > 0);
 
   const bitmap = await createImageBitmap(page.processedBlob);
   try {
@@ -234,60 +239,14 @@ async function renderFlattenedPage(params: {
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bitmap, 0, 0, outW, outH);
 
-      // 1. TRUE PIXEL REDACTION — irreversibly erases underlying pixels
-      if (page.redactions && page.redactions.length > 0) {
-        for (const rect of page.redactions) {
-          const rx = Math.max(0, Math.floor(rect.x * outW));
-          const ry = Math.max(0, Math.floor(rect.y * outH));
-          const rw = Math.max(1, Math.min(outW - rx, Math.ceil(rect.width * outW)));
-          const rh = Math.max(1, Math.min(outH - ry, Math.ceil(rect.height * outH)));
-
-          if (rect.mode === 'pixelate') {
-            const imgData = ctx.getImageData(rx, ry, rw, rh);
-            const d = imgData.data;
-            const block = Math.max(12, Math.round(Math.min(rw, rh) * 0.24));
-            for (let by = 0; by < rh; by += block) {
-              for (let bx = 0; bx < rw; bx += block) {
-                let sr = 0;
-                let sg = 0;
-                let sb = 0;
-                let cnt = 0;
-                const yEnd = Math.min(rh, by + block);
-                const xEnd = Math.min(rw, bx + block);
-                for (let py = by; py < yEnd; py++) {
-                  for (let px = bx; px < xEnd; px++) {
-                    const idx = (py * rw + px) * 4;
-                    sr += d[idx];
-                    sg += d[idx + 1];
-                    sb += d[idx + 2];
-                    cnt++;
-                  }
-                }
-                const ar = Math.round(sr / Math.max(1, cnt));
-                const ag = Math.round(sg / Math.max(1, cnt));
-                const ab = Math.round(sb / Math.max(1, cnt));
-                for (let py = by; py < yEnd; py++) {
-                  for (let px = bx; px < xEnd; px++) {
-                    const idx = (py * rw + px) * 4;
-                    d[idx] = ar;
-                    d[idx + 1] = ag;
-                    d[idx + 2] = ab;
-                    d[idx + 3] = 255;
-                  }
-                }
-              }
-            }
-            ctx.putImageData(imgData, rx, ry);
-          } else {
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(rx, ry, rw, rh);
-          }
-        }
+      // 1. TRUE PIXEL REDACTION — irreversibly erases underlying pixels (blackout / mosaic / blur)
+      if (unbakedRedactions.length > 0) {
+        drawRedactionRectsOnCanvas(ctx, unbakedRedactions, outW, outH);
       }
 
-      // 2. Bake signatures/stamps when exporting raster JPG/PNG or DOCX
-      if (bakeSignatures && page.annotations && page.annotations.length > 0) {
-        for (const ann of page.annotations) {
+      // 2. Bake unbaked signatures/stamps when exporting raster JPG/PNG or DOCX
+      if (bakeSignatures && unbakedAnnotations.length > 0) {
+        for (const ann of unbakedAnnotations) {
           const sigBlob = signatureMap.get(ann.signatureId);
           if (!sigBlob) continue;
           const sigBmp = await createImageBitmap(sigBlob);
@@ -495,8 +454,23 @@ async function buildSinglePdfBytes(params: {
         if (ocr.lines.length > 0) {
           for (const line of ocr.lines) {
             const lineWords = line.words ?? [];
-            for (let wi = 0; wi < lineWords.length; wi++) {
-              drawOcrWord(lineWords[wi], wi < lineWords.length - 1);
+            if (lineWords.length > 0) {
+              for (let wi = 0; wi < lineWords.length; wi++) {
+                drawOcrWord(lineWords[wi], wi < lineWords.length - 1);
+              }
+            } else if (line.text.trim()) {
+              const b = line.normBbox
+                ? {
+                    x0: line.normBbox.x0 * srcW,
+                    y0: line.normBbox.y0 * srcH,
+                    x1: line.normBbox.x1 * srcW,
+                    y1: line.normBbox.y1 * srcH,
+                  }
+                : line.bbox;
+              drawOcrWord(
+                { text: line.text.trim(), confidence: line.confidence, bbox: b },
+                false
+              );
             }
           }
         } else {
@@ -527,9 +501,10 @@ async function buildSinglePdfBytes(params: {
       }
     }
 
-    // 3. Draw placed Transparent PNG Signatures / Stamps at exact page coordinates
-    if (pageItem.annotations && pageItem.annotations.length > 0) {
-      for (const ann of pageItem.annotations) {
+    // 3. Draw placed Transparent PNG Signatures / Stamps (skip already-baked signatures)
+    const unbakedPdfAnns = (pageItem.annotations ?? []).filter((a) => !a.baked);
+    if (unbakedPdfAnns.length > 0) {
+      for (const ann of unbakedPdfAnns) {
         const sigImg = embeddedSigCache.get(ann.signatureId);
         if (!sigImg) continue;
         const wPt = ann.width * drawW;
@@ -980,65 +955,6 @@ async function exportPagesToImages(
   };
 }
 
-/**
- * Groups raw OCR lines into clean document paragraphs for Word (.docx) export:
- * preserves blank-line breaks, list bullets/numbering, and standalone headings while
- * keeping multi-line sentences flowing neatly.
- */
-function groupOcrTextIntoParagraphs(rawText: string): Array<{ text: string; isHeading: boolean }> {
-  const lines = rawText.split(/\r?\n/);
-  const paragraphs: Array<{ text: string; isHeading: boolean }> = [];
-  let buffer: string[] = [];
-
-  const flush = () => {
-    if (buffer.length === 0) return;
-    const joined = buffer.join(' ').replace(/\s+/g, ' ').trim();
-    if (joined) {
-      const letters = joined.replace(/[^a-zA-Z\u00C0-\u1EF9]/g, '');
-      const isUpperHeading =
-        buffer.length === 1 &&
-        joined.length >= 4 &&
-        joined.length <= 72 &&
-        letters.length >= 4 &&
-        letters === letters.toUpperCase();
-      paragraphs.push({ text: joined, isHeading: isUpperHeading });
-    }
-    buffer = [];
-  };
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) {
-      flush();
-      continue;
-    }
-
-    const isListStart = /^([-•*+]|(\d+|[a-zA-Z])[.)])\s+/.test(trimmed);
-    if (isListStart) {
-      flush();
-      buffer.push(trimmed);
-      continue;
-    }
-
-    const letters = trimmed.replace(/[^a-zA-Z\u00C0-\u1EF9]/g, '');
-    const isStandaloneUpper =
-      trimmed.length <= 72 && letters.length >= 4 && letters === letters.toUpperCase();
-    if (isStandaloneUpper) {
-      flush();
-      paragraphs.push({ text: trimmed, isHeading: true });
-      continue;
-    }
-
-    buffer.push(trimmed);
-    // Split paragraph naturally after terminal punctuation on a short line
-    if (/[.!?:;]$/.test(trimmed) && trimmed.length < 62) {
-      flush();
-    }
-  }
-  flush();
-  return paragraphs;
-}
-
 async function generateDocx(
   reqId: string,
   pages: ExportPageInput[],
@@ -1051,6 +967,7 @@ async function generateDocx(
   }
 
   emitProgress(reqId, 'Đang nạp bộ xuất Microsoft Word (.docx)...', 0.06);
+  const docxMod = await import('docx');
   const {
     AlignmentType,
     Document,
@@ -1062,13 +979,14 @@ async function generateDocx(
     PageBreak,
     PageNumber,
     Paragraph,
+    Table,
     TextRun,
-  } = await import('docx');
+  } = docxMod;
 
   const signatureMap = new Map(signatures.map((s) => [s.id, s.blob]));
   emitProgress(reqId, 'Đang dựng cấu trúc tài liệu Word (.docx)...', 0.12);
 
-  const children: InstanceType<typeof Paragraph>[] = [];
+  const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = [];
 
   for (let i = 0; i < pages.length; i++) {
     const page = pages[i];
@@ -1136,21 +1054,9 @@ async function generateDocx(
     if (options.mode === 'text-and-images' || options.mode === 'text-only') {
       const textContent = (page.editedText ?? page.ocrResult?.fullText ?? '').trim();
       if (textContent) {
-        const grouped = groupOcrTextIntoParagraphs(textContent);
-        for (const para of grouped) {
-          children.push(
-            new Paragraph({
-              spacing: { before: para.isHeading ? 120 : 0, after: 120, line: 276 },
-              children: [
-                new TextRun({
-                  text: para.text,
-                  bold: para.isHeading,
-                  font: 'Roboto',
-                  size: para.isHeading ? 24 : 22,
-                }),
-              ],
-            })
-          );
+        const mdNodes = buildDocxNodesFromMarkdown(docxMod, textContent);
+        for (const node of mdNodes) {
+          children.push(node);
         }
       } else {
         children.push(

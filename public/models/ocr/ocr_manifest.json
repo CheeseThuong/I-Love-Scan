@@ -1,0 +1,110 @@
+{
+  "version": "1.0.0",
+  "exportedAt": "2026-12-23T01:33:45.051500+00:00",
+  "quantizationStrategy": "int8-full",
+  "totalModelBytes": 3495028,
+  "totalModelMb": 3.333,
+  "det": {
+    "file": "ppocr_det_int8.onnx",
+    "source": "PP-OCRv4 Mobile Det (SWHL/RapidOCR)",
+    "opset": 17,
+    "simplified": false,
+    "inputName": "x",
+    "outputName": "sigmoid_0.tmp_0",
+    "inputShape": [
+      1,
+      3,
+      -1,
+      -1
+    ],
+    "channelOrder": "bgr",
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "dbThresh": 0.3,
+    "boxThresh": 0.5,
+    "unclipRatio": 1.55,
+    "maxSideDesktop": 960,
+    "maxSideMobile": 640,
+    "sizeBytes": 1340266,
+    "sizeMb": 1.278,
+    "sha256": "4e0c265e42b6e973b14e340a476566ce00bc5ce3140ecb5d2233de8a58bc4249"
+  },
+  "rec": {
+    "file": "ppocr_rec_vi_int8.onnx",
+    "source": "PP-OCRv5 Mobile Rec Vietnamese (Apache-2.0, 926-char full Vietnamese)",
+    "opset": 17,
+    "simplified": false,
+    "inputName": "x",
+    "outputName": "fetch_name_0",
+    "inputShape": [
+      1,
+      3,
+      48,
+      -1
+    ],
+    "recHeight": 48,
+    "maxRecWidth": 1280,
+    "channelOrder": "bgr",
+    "mean": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "std": [
+      0.5,
+      0.5,
+      0.5
+    ],
+    "ctcBlankIndex": 0,
+    "useSpaceChar": true,
+    "numClasses": 928,
+    "sizeBytes": 2154762,
+    "sizeMb": 2.055,
+    "sha256": "ff19269fe286623fbd3d3a0199baca336919f3ed7606c4fb4d5ecf80cd71c17c"
+  },
+  "dict": {
+    "file": "vi_dict.txt",
+    "numEntries": 926,
+    "vietnameseDiacriticsCoverage": "134/134 (100%)",
+    "sizeBytes": 2976,
+    "sha256": "0081e7f08724242c40ca7be750260c158c2431a120db5f7e1bdff8a5afaba76d"
+  },
+  "verification": {
+    "sampleExpectedLines": [
+      "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+      "Độc lập - Tự do - Hạnh phúc",
+      "BIÊN LAI THANH TOÁN DỊCH VỤ",
+      "Nguyễn Văn Thành · Tổng cộng: 370.000 đ"
+    ],
+    "sampleDecodedLines": [
+      {
+        "text": "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+        "confidence": 99.2
+      },
+      {
+        "text": "Độc lập - Tự do - Hạnh phúc",
+        "confidence": 98.52
+      },
+      {
+        "text": "BIÊN LAI THANH TOÁN DỊCH VỤ",
+        "confidence": 99.25
+      },
+      {
+        "text": "Nguyễn Văn Thành : Tổng cộng: 370.000 đ",
+        "confidence": 97.5
+      }
+    ],
+    "charSimilarity": 0.9923,
+    "meanConfidence": 98.62,
+    "detMsCpu": 90.91,
+    "recMsCpu": 162.57
+  }
+}

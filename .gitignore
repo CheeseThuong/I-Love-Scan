@@ -12,3 +12,7 @@ tests/artifacts
 playwright-report
 test-results
 
+
+ml/ocr/cache/
+ml/checkpoints/
+ml/data/

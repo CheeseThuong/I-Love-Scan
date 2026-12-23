@@ -446,7 +446,7 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     });
     await page.getByRole('button', { name: 'Xong' }).click();
 
-    // 2E. Che mờ & Ký (PageAnnotateStudio): draw redaction -> save signature -> place -> Hoàn thành
+    // 2E. Che mờ & Ký (PageAnnotateStudio): verify canvas visible (>250px) -> draw redaction -> save signature -> place -> Hoàn thành -> verify permanent pixel blackout!
     await page.locator('button[title*="Che mờ thật"]').first().click();
     await page.waitForSelector('button:has-text("Hoàn thành")');
     await auditMobileViewportAndButtons(page, `${projectName}:AnnotateStudio`);
@@ -455,10 +455,11 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     await expect(annotateImg).toBeVisible();
     await page.waitForFunction(() => {
       const img = document.querySelector('main img[alt^="Biên tập trang"]') as HTMLImageElement | null;
-      return Boolean(img && img.complete && img.naturalWidth > 0 && img.getBoundingClientRect().width > 120);
+      return Boolean(img && img.complete && img.naturalWidth > 0 && img.getBoundingClientRect().height > 250);
     });
     const stageBox = await annotateImg.boundingBox();
     expect(stageBox).not.toBeNull();
+    expect(stageBox!.height, 'PageAnnotateStudio canvas height must be > 250px').toBeGreaterThan(250);
     await page.mouse.move(stageBox!.x + stageBox!.width * 0.2, stageBox!.y + stageBox!.height * 0.25);
     await page.mouse.down();
     await page.mouse.move(stageBox!.x + stageBox!.width * 0.6, stageBox!.y + stageBox!.height * 0.35, { steps: 5 });
@@ -467,7 +468,7 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     await page.getByRole('button', { name: 'Xong', exact: true }).click();
 
     // Create & place typed signature via Bottom Sheet
-    await page.getByRole('button', { name: /Chữ ký/ }).click();
+    await page.getByRole('tab', { name: /Chữ ký/ }).click();
     await page.getByRole('button', { name: 'Tạo mới' }).click();
     await page.getByRole('button', { name: /Gõ tên/ }).click();
     await page.getByRole('button', { name: 'Lưu vào kho chữ ký' }).click();
@@ -483,6 +484,56 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     const dbAfterAnnotate = await readIndexedDbState(page);
     expect(dbAfterAnnotate.pages[0].redactionsCount).toBeGreaterThanOrEqual(1);
     expect(dbAfterAnnotate.pages[0].annotationsCount).toBeGreaterThanOrEqual(1);
+
+    // Verify pixels inside the redacted region (x=40%, y=30%) of processedBlob are permanently solid black!
+    const redactedSample = await page.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('ILoveScanOfflineDB');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const pages: any[] = await new Promise((resolve, reject) => {
+        const tx = db.transaction('pages', 'readonly');
+        const req = tx.objectStore('pages').getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      pages.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const raw = pages[0].processedBlob;
+      const blob: Blob =
+        raw instanceof Blob
+          ? raw
+          : new Blob([raw.bytes], { type: raw.type || 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('decode failed'));
+          el.src = url;
+        });
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        const ctx = c.getContext('2d')!;
+        ctx.drawImage(img, 0, 0);
+        const px = ctx.getImageData(
+          Math.round(c.width * 0.4),
+          Math.round(c.height * 0.3),
+          1,
+          1
+        ).data;
+        c.width = 0;
+        c.height = 0;
+        return { r: px[0], g: px[1], b: px[2] };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    });
+    expect(redactedSample.r).toBeLessThan(18);
+    expect(redactedSample.g).toBeLessThan(18);
+    expect(redactedSample.b).toBeLessThan(18);
 
     // 2F. Pro PDF Studio: Mobile Advanced Bottom Sheet (Watermark + Áp dụng) -> Export PDF & Word (.docx)
     await page.getByRole('button', { name: 'PDF Studio' }).click();
@@ -525,11 +576,40 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
     expect(docxExp!.magicHeader.startsWith('PK'), `Invalid DOCX ZIP header: ${docxExp!.magicHeader}`).toBe(true);
     expect(docxExp!.size).toBeGreaterThan(4_000);
 
-    // 2G. OCR Split View on Mobile (Segmented Control Ảnh gốc / Văn bản + Editable Text)
+    // 2G. Multi-Engine OCR Split View on Mobile (3 Modes + Pro ONNX Live Inference + AI Vision Settings)
     await page.getByRole('button', { name: /^OCR$/ }).click();
     const ocrArea = page.locator('textarea');
     await expect(ocrArea).toBeVisible();
-    await ocrArea.fill('HỢP ĐỒNG DỊCH VỤ SỐ HÓA HỒ SƠ TIẾNG VIỆT');
+    await auditMobileViewportAndButtons(page, `${projectName}:OcrBasicMode`);
+
+    // Switch to Pro ONNX (Offline) and run real 2-stage Vietnamese ONNX OCR in-browser
+    const proOnnxBtn = page.getByRole('radio', { name: /Pro ONNX/ });
+    await expect(proOnnxBtn).toBeVisible();
+    await proOnnxBtn.click();
+    await auditMobileViewportAndButtons(page, `${projectName}:OcrProOnnxMode`);
+    await page.getByRole('button', { name: /Nhận diện/ }).first().click();
+    await expect(ocrArea).toHaveValue(/BIÊN LAI|THANH TOÁN|DỊCH VỤ|370/i, {
+      timeout: 45_000,
+    });
+    // After first Pro ONNX run, CacheStorage badge flips to "Đã tải offline"
+    await expect(page.getByText('Đã tải offline')).toBeVisible({ timeout: 10_000 });
+
+    // Switch to AI Vision (Viết tay) -> verify "Nhận diện lại bằng AI Vision" CTA & Settings Bottom Sheet
+    const aiVisionBtn = page.getByRole('radio', { name: /AI Vision/ });
+    await aiVisionBtn.click();
+    await expect(page.getByRole('button', { name: /Nhận diện lại bằng AI Vision/ })).toBeVisible();
+    await auditMobileViewportAndButtons(page, `${projectName}:OcrAiVisionMode`);
+    await page.getByRole('button', { name: 'Cài đặt API' }).click();
+    const aiDialog = page.getByRole('dialog');
+    await expect(aiDialog).toBeVisible();
+    await auditMobileViewportAndButtons(page, `${projectName}:AiVisionSettingsSheet`);
+    await aiDialog.getByRole('button', { name: /Local VLM/ }).click();
+    await expect(aiDialog.getByText(/Bảo mật nội bộ \(Local\)/)).toBeVisible();
+    await aiDialog.getByRole('button', { name: 'Hủy', exact: true }).click();
+    await expect(aiDialog).toBeHidden();
+
+    // Switch back to Pro ONNX, toggle Ảnh gốc / Văn bản segmented control, capture screenshot
+    await proOnnxBtn.click();
     await page.getByRole('button', { name: 'Ảnh gốc' }).click();
     await page.getByRole('button', { name: /Văn bản/ }).click();
     await page.screenshot({

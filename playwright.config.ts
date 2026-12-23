@@ -29,7 +29,25 @@ export default defineConfig({
   },
   projects: [
     {
+      name: 'desktop-chrome',
+      testMatch: /studio-v5\.spec\.ts/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 1280, height: 820 },
+        isMobile: false,
+        hasTouch: false,
+        launchOptions: {
+          args: [
+            '--ignore-certificate-errors',
+            '--use-fake-ui-for-media-stream',
+            '--use-fake-device-for-media-stream',
+          ],
+        },
+      },
+    },
+    {
       name: 'iphone-15-pro',
+      testMatch: /mobile-full\.spec\.ts/,
       use: {
         browserName: 'webkit',
         viewport: { width: 390, height: 844 },
@@ -42,6 +60,7 @@ export default defineConfig({
     },
     {
       name: 'pixel-7',
+      testMatch: /mobile-full\.spec\.ts/,
       use: {
         browserName: 'chromium',
         viewport: { width: 412, height: 915 },
@@ -61,6 +80,7 @@ export default defineConfig({
     },
     {
       name: 'budget-android',
+      testMatch: /mobile-full\.spec\.ts/,
       use: {
         browserName: 'chromium',
         viewport: { width: 360, height: 800 },

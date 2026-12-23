@@ -126,8 +126,11 @@ function buildRectificationBadges(
   }
   if (report.snappedPaperLabel) {
     tags.push(`Chuẩn ${report.snappedPaperLabel}`);
-  } else if (report.trueAspectMethod === 'zhang-he') {
-    tags.push('Tỷ lệ 3D');
+  } else {
+    tags.push('Khổ tự do');
+  }
+  if (report.lowResUpscaled) {
+    tags.push('Ảnh gốc nhỏ · 2x');
   }
   return tags;
 }

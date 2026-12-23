@@ -40,6 +40,10 @@ function buildQuickLookSummary(page: ScannerPage): string {
     }
     if (r.antiGlareApplied) parts.push('Khử chói');
     if (r.snappedPaperLabel) parts.push(`Chuẩn ${r.snappedPaperLabel}`);
+    else parts.push('Khổ tự do');
+    if (r.lowResUpscaled) {
+      parts.push(`Gốc ${page.originalWidth}×${page.originalHeight}px`);
+    }
   }
   return parts.join(' · ');
 }

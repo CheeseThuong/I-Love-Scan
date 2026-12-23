@@ -1,13 +1,14 @@
 /// <reference lib="webworker" />
 
 import type { RecognizeResult, Worker as TesseractWorker } from 'tesseract.js';
+import { postProcessVietnameseOcr } from '../core/ocr/viPostProcessor';
 import type {
   IOcrEngine,
   OcrProgressEvent,
   OcrRecognizeOptions,
   OcrRecognizeOutput,
 } from '../services/ocr/IOcrEngine';
-import { PaddleOnnxOcrEngine } from '../services/ocr/PaddleOnnxOcrEngine';
+import { OnnxPaddleOcrEngine } from './ocr/OnnxPaddleOcrEngine';
 import type {
   OcrLanguage,
   OcrLine,
@@ -16,6 +17,9 @@ import type {
   RotationAngle,
 } from '../types/scanner';
 import type { OcrMessage, OcrRequest } from '../types/workers';
+import { releaseCanvas } from '../utils/canvasMemory';
+import { MatScope, type CvModule } from './vision/cvTypes';
+import { preprocessFormForTesseract } from './vision/ocrPreprocess';
 import {
   analyzeBitmapSideways,
   rotateBitmapToBlobs,
@@ -238,7 +242,7 @@ function extractLinesAndWords(data: RecognizeResult['data']): {
  */
 class TesseractOcrEngine implements IOcrEngine {
   readonly engineId = 'tesseract-wasm';
-  readonly displayName = 'Tesseract.js WASM (LSTM)';
+  readonly displayName = 'Tesseract.js WASM (Form Preprocessed)';
   readonly supportedLanguages: readonly OcrLanguage[] = ['vie+eng', 'vie', 'eng'];
 
   private worker: TesseractWorker | null = null;
@@ -247,6 +251,78 @@ class TesseractOcrEngine implements IOcrEngine {
   private currentProgressCb: ((event: OcrProgressEvent) => void) | null = null;
   private progressRange: [number, number] = [0.25, 0.5];
   private progressStage: OcrProgressEvent['stage'] = 'initializing';
+  private readonly getCv: () => Promise<CvModule>;
+
+  constructor(getCv: () => Promise<CvModule>) {
+    this.getCv = getCv;
+  }
+
+  /**
+   * Runs the shared Form Ink Preprocessor (Red Stamp Eraser + Dotted/Underline Remover +
+   * Blue Ink Booster + Clean Sauvola Binarization) before sending image to Tesseract.js.
+   */
+  private async buildPreprocessedTesseractBlob(
+    blob: Blob,
+    rawRgba?: { data: Uint8ClampedArray; width: number; height: number }
+  ): Promise<{ blob: Blob; preprocessed: boolean }> {
+    if (typeof OffscreenCanvas === 'undefined') {
+      return { blob, preprocessed: false };
+    }
+    try {
+      const cv = await this.getCv();
+      let width = 0;
+      let height = 0;
+      let rgbaBytes: Uint8ClampedArray;
+
+      if (rawRgba) {
+        width = rawRgba.width;
+        height = rawRgba.height;
+        rgbaBytes = rawRgba.data;
+      } else {
+        const bmp = await createImageBitmap(blob);
+        try {
+          width = bmp.width;
+          height = bmp.height;
+          const srcCanvas = new OffscreenCanvas(width, height);
+          try {
+            const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+            if (!ctx) return { blob, preprocessed: false };
+            ctx.drawImage(bmp, 0, 0, width, height);
+            rgbaBytes = ctx.getImageData(0, 0, width, height).data;
+          } finally {
+            releaseCanvas(srcCanvas);
+          }
+        } finally {
+          bmp.close();
+        }
+      }
+
+      const scope = new MatScope();
+      let cleanCopy: Uint8ClampedArray;
+      try {
+        const srcMat = scope.track(new cv.Mat(height, width, cv.CV_8UC4));
+        srcMat.data.set(rgbaBytes);
+        const pre = preprocessFormForTesseract(cv, srcMat, scope);
+        cleanCopy = new Uint8ClampedArray(pre.rgbaMat.data);
+      } finally {
+        scope.dispose();
+      }
+
+      const outCanvas = new OffscreenCanvas(width, height);
+      try {
+        const outCtx = outCanvas.getContext('2d');
+        if (!outCtx) return { blob, preprocessed: false };
+        outCtx.putImageData(new ImageData(cleanCopy as Uint8ClampedArray<ArrayBuffer>, width, height), 0, 0);
+        const outBlob = await outCanvas.convertToBlob({ type: 'image/png' });
+        return { blob: outBlob, preprocessed: true };
+      } finally {
+        releaseCanvas(outCanvas);
+      }
+    } catch (err) {
+      console.warn('[TesseractOcrEngine] Form preprocessing skipped, using source blob:', err);
+      return { blob, preprocessed: false };
+    }
+  }
 
   async init(
     language: OcrLanguage,
@@ -282,7 +358,7 @@ class TesseractOcrEngine implements IOcrEngine {
     this.progressStage = 'initializing';
     this.progressRange = [0.25, 0.45];
 
-    const { createWorker, OEM } = await import('tesseract.js');
+    const { createWorker, OEM, PSM } = await import('tesseract.js');
     const worker = await createWorker(language, OEM.LSTM_ONLY, {
       workerPath: `${origin}/wasm/tesseract/worker.min.js`,
       corePath: `${origin}/wasm/tesseract`,
@@ -303,6 +379,7 @@ class TesseractOcrEngine implements IOcrEngine {
     });
 
     await worker.setParameters({
+      tessedit_pageseg_mode: PSM.AUTO,
       preserve_interword_spaces: '1',
     });
 
@@ -360,11 +437,23 @@ class TesseractOcrEngine implements IOcrEngine {
         }
       }
 
+      // 2.5 Mandatory Form Ink Preprocessor (Red Stamp Eraser + Dotted Line Removal + Sauvola B&W)
+      options.onProgress?.({
+        stage: 'initializing',
+        status: 'Khử mộc đỏ, xóa dòng kẻ chấm & nhị phân Sauvola...',
+        progress: 0.54,
+        fromCache: this.lastLoadedFromCache,
+      });
+      const prePrimary = await this.buildPreprocessedTesseractBlob(
+        primaryBlob,
+        primaryAngle === 0 ? options.rawRgba : undefined
+      );
+
       // 3. Primary Recognition Pass
       this.progressStage = 'recognizing';
-      this.progressRange = [0.52, 0.88];
+      this.progressRange = [0.56, 0.88];
       const primaryRec = await this.worker.recognize(
-        primaryBlob,
+        prePrimary.blob,
         {},
         { text: true, blocks: true }
       );
@@ -393,10 +482,11 @@ class TesseractOcrEngine implements IOcrEngine {
         });
 
         const flipped = await rotateBitmapToBlobs(bitmap, flipAngle);
+        const preFlipped = await this.buildPreprocessedTesseractBlob(flipped.blob);
         this.progressStage = 'recognizing';
         this.progressRange = [0.9, 0.99];
         const flipRec = await this.worker.recognize(
-          flipped.blob,
+          preFlipped.blob,
           {},
           { text: true, blocks: true }
         );
@@ -417,19 +507,31 @@ class TesseractOcrEngine implements IOcrEngine {
         }
       }
 
-      const result: OcrResult = {
+      // 5. Filter noisy words (< 38% confidence special-char noise) & run Vietnamese Post-Processor
+      const cleaned = postProcessVietnameseOcr({
         fullText: chosen.fullText,
+        lines: chosen.lines,
+        words: chosen.words,
+        minWordConfidence: 38,
+      });
+
+      const result: OcrResult = {
+        fullText: cleaned.fullText,
         confidence: chosen.confidence,
         language: options.language,
-        engineName: this.displayName,
+        engineName: prePrimary.preprocessed
+          ? 'Tesseract.js WASM (Form Preprocessed)'
+          : 'Tesseract.js WASM (LSTM)',
+        engineMode: 'tesseract',
         durationMs: Math.round(performance.now() - start),
         imageWidth: chosenW,
         imageHeight: chosenH,
-        lines: chosen.lines,
-        words: chosen.words,
+        lines: cleaned.lines,
+        words: cleaned.words,
         recognizedAt: Date.now(),
         appliedRotationDeg: chosenAngle,
         loadedFromOfflineCache: this.lastLoadedFromCache,
+        preprocessed: prePrimary.preprocessed,
       };
 
       return {
@@ -451,8 +553,8 @@ class TesseractOcrEngine implements IOcrEngine {
   }
 }
 
-const tesseractEngine: IOcrEngine = new TesseractOcrEngine();
-const paddleEngine: IOcrEngine = new PaddleOnnxOcrEngine();
+const paddleEngine = new OnnxPaddleOcrEngine();
+const tesseractEngine: IOcrEngine = new TesseractOcrEngine(() => paddleEngine.getOpenCv());
 
 function resolveEngine(requested?: 'tesseract' | 'paddle-onnx'): IOcrEngine {
   return requested === 'paddle-onnx' ? paddleEngine : tesseractEngine;
@@ -470,9 +572,23 @@ self.onmessage = async (event: MessageEvent<OcrRequest>) => {
 
     if (req.type === 'recognize') {
       const engine = resolveEngine(req.payload.engine);
+      const rawImg = req.payload.rawImage;
+      const rawRgba =
+        rawImg && rawImg.rawWidth && rawImg.rawHeight
+          ? {
+              data: new Uint8ClampedArray(rawImg.buffer),
+              width: rawImg.rawWidth,
+              height: rawImg.rawHeight,
+            }
+          : undefined;
+
       const output = await engine.recognize(req.payload.blob, {
         language: req.payload.language,
         autoOrient: req.payload.autoOrient ?? true,
+        enableHandwritingVietOcr: req.payload.enableHandwritingVietOcr ?? true,
+        isMobile: req.payload.isMobile,
+        wasmThreads: req.payload.wasmThreads,
+        rawRgba,
         onProgress: (ev) => {
           const progressMsg: OcrMessage = {
             id: req.id,

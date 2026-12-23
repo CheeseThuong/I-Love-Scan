@@ -193,9 +193,11 @@ export function classifyPageScene(cv: CvModule, rgbMat: CvMat): SceneClassificat
 }
 
 /**
- * Estimates smooth local paper background illumination BG(x, y) on a 256px downscaled
- * Lab L channel using `dilate` + `MORPH_CLOSE` (erasing dark text completely, keeping only
- * paper color & cast shadows) + wide `GaussianBlur`, bilinearly upscaled to full-res.
+ * Multi-Scale Wide-Shadow Background Illumination Estimator BG(x, y):
+ * Runs on a 256px downscaled CIE Lab L channel combining TWO morphological closing
+ * scales (~7–9% of image edge) with wide Gaussian + edge-preserving smoothing so both
+ * narrow text/table lines AND wide hand/phone cast shadows covering half a page are
+ * cleanly modeled without creating halos or clipping highlights.
  */
 export function estimateSmoothIlluminationMap(
   cv: CvModule,
@@ -210,33 +212,73 @@ export function estimateSmoothIlluminationMap(
     const small = resizeToLongEdge(cv, lChannel, 256, localScope);
     const sW = small.cols;
     const sH = small.rows;
+    const longS = Math.max(sW, sH);
     const minS = Math.min(sW, sH);
 
-    // Dilate + MORPH_CLOSE removes dark printed characters & table lines completely
-    const dilK = Math.max(5, Math.min(13, Math.round(minS * 0.04) | 1));
+    // Scale 1 (~4% dilate + ~7% MORPH_CLOSE): completely erases dark text lines, prices & table borders
+    // while accurately hugging the true luminance of wide shadowed paper regions.
+    const dilK = Math.max(5, Math.min(11, Math.round(longS * 0.035) | 1));
     const dilKernel = localScope.track(
       cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(dilK, dilK))
     );
     const dilated = localScope.track(new cv.Mat());
     cv.dilate(small, dilated, dilKernel);
 
-    const closeK = Math.max(11, Math.min(25, Math.round(minS * 0.08) | 1));
-    const closeKernel = localScope.track(
-      cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(closeK, closeK))
+    const closeSmallK = Math.max(11, Math.min(21, Math.round(longS * 0.072) | 1));
+    const closeSmallKernel = localScope.track(
+      cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(closeSmallK, closeSmallK))
     );
-    const closed = localScope.track(new cv.Mat());
-    cv.morphologyEx(dilated, closed, cv.MORPH_CLOSE, closeKernel, new cv.Point(-1, -1), 1);
+    const closedFine = localScope.track(new cv.Mat());
+    cv.morphologyEx(
+      dilated,
+      closedFine,
+      cv.MORPH_CLOSE,
+      closeSmallKernel,
+      new cv.Point(-1, -1),
+      1
+    );
 
-    const blurK = Math.max(19, Math.min(51, Math.round(minS * 0.18) | 1));
-    const blurred = localScope.track(new cv.Mat());
-    cv.GaussianBlur(closed, blurred, new cv.Size(blurK, blurK), 0);
+    // Scale 2 (Wide multi-scale smoothing): combine fine & wide Gaussian envelopes without
+    // over-dilating the bright side into a dark cast shadow (guided min-clamp on shadow drops)
+    const blurFineK = Math.max(15, Math.min(31, Math.round(minS * 0.13) | 1));
+    const blurredFine = localScope.track(new cv.Mat());
+    cv.GaussianBlur(closedFine, blurredFine, new cv.Size(blurFineK, blurFineK), 0);
+
+    const blurWideK = Math.max(25, Math.min(51, Math.round(minS * 0.21) | 1));
+    const blurredWide = localScope.track(new cv.Mat());
+    cv.GaussianBlur(closedFine, blurredWide, new cv.Size(blurWideK, blurWideK), 0);
+
+    const blendedBg = localScope.track(new cv.Mat(sH, sW, cv.CV_8UC1));
+    const fData = blurredFine.data;
+    const wData = blurredWide.data;
+    const bData = blendedBg.data;
+    for (let i = 0; i < bData.length; i++) {
+      // Prevent bright regions from bleeding across a sharp shadow boundary and inflating shadow bgL
+      const avg = (fData[i] * 6 + wData[i] * 4) / 10;
+      bData[i] = fData[i] < wData[i] - 8 ? Math.round((fData[i] * 8 + wData[i] * 2) / 10) : Math.round(avg);
+    }
 
     const bgFull = callerScope.track(new cv.Mat());
-    cv.resize(blurred, bgFull, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
+    cv.resize(blendedBg, bgFull, new cv.Size(w, h), 0, 0, cv.INTER_LINEAR);
     return bgFull;
   } finally {
     localScope.dispose();
   }
+}
+
+/** Measures shadow dynamic range (p95 - p15) on background illumination map to detect wide shadows. */
+function measureShadowDynamicRange(bgMap: CvMat): number {
+  const data = bgMap.data;
+  const hist = new Uint32Array(256);
+  const step = Math.max(1, Math.floor(data.length / 8192));
+  let total = 0;
+  for (let i = 0; i < data.length; i += step) {
+    hist[data[i]]++;
+    total++;
+  }
+  const p15 = percentileFromHist(hist, total, 0.15);
+  const p95 = percentileFromHist(hist, total, 0.95);
+  return Math.max(0, p95 - p15);
 }
 
 /**
@@ -615,9 +657,17 @@ export function applyImageFilterV3(
         applyEdgeAwareSharpenOnLab(cv, lab, isMagicV2 ? 102 : 88, 252);
       } else {
         // `color_glossy` scene (colorful menus, product boxes, photo IDs):
-        // Balanced 40% illumination evening + Bounded Gray-World AWB + gentle CLAHE + Anti-Glare
+        // Adaptive wide-shadow removal: lifts asymmetric hand/phone cast shadows cleanly
+        // (up to 76% division blend when strong side-shadow detected) while protecting
+        // vivid menu colors in CIE Lab a/b channels and preventing center highlight blowout!
+        const shadowRange = measureShadowDynamicRange(bgL);
+        const adaptiveBlend =
+          shadowRange >= 26
+            ? Math.min(0.78, 0.44 + ((shadowRange - 26) / 60) * 0.34)
+            : 0.42;
+
         const lFlat = applySoftKneeIllumination(cv, lOrig, localScope, {
-          blend: 0.4,
+          blend: adaptiveBlend,
           targetPaper: 242,
           kneeStart: 212,
           ceiling: 248,

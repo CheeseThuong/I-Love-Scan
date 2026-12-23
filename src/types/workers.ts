@@ -184,7 +184,11 @@ export type OcrRequest =
         blob: Blob;
         language: OcrLanguage;
         autoOrient?: boolean;
+        enableHandwritingVietOcr?: boolean;
         engine?: 'tesseract' | 'paddle-onnx';
+        isMobile?: boolean;
+        wasmThreads?: number;
+        rawImage?: TransferableImage;
       };
     }
   | { id: string; type: 'terminate' };
