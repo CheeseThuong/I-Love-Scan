@@ -1,5 +1,11 @@
-import { scannerDb } from '../db/scannerDb';
+import {
+  getAllHydratedPages,
+  restorePages,
+  saveSignatureAsset,
+  scannerDb,
+} from '../db/scannerDb';
 import type {
+  CccdPageData,
   ScannerDocument,
   ScannerPage,
   SignatureAsset,
@@ -32,9 +38,16 @@ export interface OfflineStorageReport {
   ocrPacks: OcrPackCacheStatus[];
 }
 
+interface BackupManifestCccdSide extends Omit<CccdPageData['front'], 'originalBlob' | 'processedBlob'> {
+  originalPath: string;
+  originalType: string;
+  processedPath?: string;
+  processedType?: string;
+}
+
 interface BackupManifestPage extends Omit<
   ScannerPage,
-  'originalBlob' | 'processedBlob' | 'thumbnailBlob'
+  'originalBlob' | 'processedBlob' | 'thumbnailBlob' | 'cccd'
 > {
   originalPath: string;
   originalType: string;
@@ -42,6 +55,11 @@ interface BackupManifestPage extends Omit<
   processedType: string;
   thumbnailPath: string;
   thumbnailType: string;
+  cccd?: {
+    front: BackupManifestCccdSide;
+    back: BackupManifestCccdSide;
+    layout: CccdPageData['layout'];
+  };
 }
 
 interface BackupManifestSignature extends Omit<SignatureAsset, 'blob'> {
@@ -73,22 +91,20 @@ async function estimateCacheEntryBytes(res: Response): Promise<number> {
 }
 
 export async function getDetailedStorageReport(): Promise<OfflineStorageReport> {
-  const [estimate, documents, pages, exportsList, signatures] = await Promise.all([
+  const [estimate, documents, pageCount, blobsList, exportsList, signatures] = await Promise.all([
     typeof navigator !== 'undefined' && navigator.storage?.estimate
       ? navigator.storage.estimate().catch(() => null)
       : Promise.resolve(null),
     scannerDb.documents.count(),
-    scannerDb.pages.toArray(),
+    scannerDb.pages.count(),
+    scannerDb.blobs.toArray(),
     scannerDb.exports.toArray(),
     scannerDb.signatures.toArray(),
   ]);
 
   let pagesBytes = 0;
-  for (const p of pages) {
-    pagesBytes +=
-      (p.originalBlob?.size ?? 0) +
-      (p.processedBlob?.size ?? 0) +
-      (p.thumbnailBlob?.size ?? 0);
+  for (const b of blobsList) {
+    pagesBytes += b.size ?? b.bytes?.byteLength ?? 0;
   }
 
   let exportsBytes = 0;
@@ -153,7 +169,7 @@ export async function getDetailedStorageReport(): Promise<OfflineStorageReport> 
     browserUsageBytes: typeof estimate?.usage === 'number' ? estimate.usage : null,
     browserQuotaBytes: typeof estimate?.quota === 'number' ? estimate.quota : null,
     documentCount: documents,
-    pageCount: pages.length,
+    pageCount,
     pagesBytes,
     exportCount: exportsList.length,
     exportsBytes,
@@ -202,7 +218,7 @@ function extForMime(mime: string): string {
 
 /**
  * Exports all IndexedDB documents, pages (native binary Blobs — ZERO Base64),
- * and signature PNGs into a portable offline backup .zip archive.
+ * dual-side CCCD originals, and signature PNGs into a portable offline backup .zip archive.
  */
 export async function createOfflineBackupZip(
   onProgress?: (status: string, progress: number) => void
@@ -210,7 +226,7 @@ export async function createOfflineBackupZip(
   onProgress?.('Đang đọc dữ liệu tài liệu từ IndexedDB...', 0.05);
   const [documents, pages, signatures] = await Promise.all([
     scannerDb.documents.toArray(),
-    scannerDb.pages.toArray(),
+    getAllHydratedPages(),
     scannerDb.signatures.toArray(),
   ]);
 
@@ -234,7 +250,43 @@ export async function createOfflineBackupZip(
     zip.file(processedPath, page.processedBlob);
     zip.file(thumbnailPath, page.thumbnailBlob);
 
-    const { originalBlob, processedBlob, thumbnailBlob, ...meta } = page;
+    let manifestCccd: BackupManifestPage['cccd'];
+    if (page.cccd) {
+      const packSide = (
+        sideKey: 'front' | 'back',
+        side: CccdPageData['front']
+      ): BackupManifestCccdSide => {
+        const sOrigExt = extForMime(side.originalBlob.type);
+        const sOrigPath = `blobs/pages/${page.id}-cccd-${sideKey}-orig.${sOrigExt}`;
+        zip.file(sOrigPath, side.originalBlob);
+
+        let sProcPath: string | undefined;
+        let sProcType: string | undefined;
+        if (side.processedBlob && side.processedBlob.size > 0) {
+          const sProcExt = extForMime(side.processedBlob.type);
+          sProcPath = `blobs/pages/${page.id}-cccd-${sideKey}-proc.${sProcExt}`;
+          sProcType = side.processedBlob.type || 'image/jpeg';
+          zip.file(sProcPath, side.processedBlob);
+        }
+
+        const { originalBlob: _so, processedBlob: _sp, ...sideMeta } = side;
+        return {
+          ...sideMeta,
+          originalPath: sOrigPath,
+          originalType: side.originalBlob.type || 'image/jpeg',
+          processedPath: sProcPath,
+          processedType: sProcType,
+        };
+      };
+
+      manifestCccd = {
+        front: packSide('front', page.cccd.front),
+        back: packSide('back', page.cccd.back),
+        layout: page.cccd.layout,
+      };
+    }
+
+    const { originalBlob, processedBlob, thumbnailBlob, cccd: _cccd, ...meta } = page;
     manifestPages.push({
       ...meta,
       originalPath,
@@ -243,6 +295,7 @@ export async function createOfflineBackupZip(
       processedType: processedBlob.type || 'image/jpeg',
       thumbnailPath,
       thumbnailType: thumbnailBlob.type || 'image/jpeg',
+      cccd: manifestCccd,
     });
 
     done++;
@@ -305,8 +358,8 @@ export async function createOfflineBackupZip(
 }
 
 /**
- * Restores documents, native binary page Blobs, and signatures from an
- * I Love Scan `.zip` backup archive into Dexie IndexedDB.
+ * Restores documents, native binary page Blobs, dual-side CCCD originals, and signatures
+ * from an I Love Scan `.zip` backup archive into Dexie IndexedDB (v3 immutable blobs store).
  */
 export async function restoreOfflineBackupZip(
   file: Blob,
@@ -344,6 +397,38 @@ export async function restoreOfflineBackupZip(
       thumbEntry.async('arraybuffer'),
     ]);
 
+    let restoredCccd: CccdPageData | undefined;
+    if (p.cccd?.front && p.cccd?.back) {
+      const unpackSide = async (
+        side: BackupManifestCccdSide
+      ): Promise<CccdPageData['front']> => {
+        const sOrigEntry = zip.file(side.originalPath);
+        const sOrigBuf = sOrigEntry ? await sOrigEntry.async('arraybuffer') : origBuf;
+        const sProcEntry = side.processedPath ? zip.file(side.processedPath) : null;
+        const sProcBuf = sProcEntry ? await sProcEntry.async('arraybuffer') : null;
+        const {
+          originalPath: _sop,
+          originalType: sOrigType,
+          processedPath: _spp,
+          processedType: sProcType,
+          ...sideRest
+        } = side;
+        return {
+          ...sideRest,
+          originalBlob: new Blob([sOrigBuf], { type: sOrigType || 'image/jpeg' }),
+          processedBlob: sProcBuf
+            ? new Blob([sProcBuf], { type: sProcType || 'image/jpeg' })
+            : undefined,
+        };
+      };
+
+      restoredCccd = {
+        front: await unpackSide(p.cccd.front),
+        back: await unpackSide(p.cccd.back),
+        layout: p.cccd.layout,
+      };
+    }
+
     const {
       originalPath: _op,
       originalType,
@@ -351,6 +436,7 @@ export async function restoreOfflineBackupZip(
       processedType,
       thumbnailPath: _tp,
       thumbnailType,
+      cccd: _mc,
       ...rest
     } = p;
 
@@ -359,6 +445,7 @@ export async function restoreOfflineBackupZip(
       originalBlob: new Blob([origBuf], { type: originalType || 'image/jpeg' }),
       processedBlob: new Blob([procBuf], { type: processedType || 'image/jpeg' }),
       thumbnailBlob: new Blob([thumbBuf], { type: thumbnailType || 'image/jpeg' }),
+      cccd: restoredCccd,
     });
 
     idx++;
@@ -382,23 +469,15 @@ export async function restoreOfflineBackupZip(
   }
 
   onProgress?.('Đang lưu vào IndexedDB (Blob)...', 0.88);
-  await scannerDb.transaction(
-    'rw',
-    scannerDb.documents,
-    scannerDb.pages,
-    scannerDb.signatures,
-    async () => {
-      if (manifest.documents.length > 0) {
-        await scannerDb.documents.bulkPut(manifest.documents);
-      }
-      if (restoredPages.length > 0) {
-        await scannerDb.pages.bulkPut(restoredPages);
-      }
-      if (restoredSignatures.length > 0) {
-        await scannerDb.signatures.bulkPut(restoredSignatures);
-      }
-    }
-  );
+  if (manifest.documents.length > 0) {
+    await scannerDb.documents.bulkPut(manifest.documents);
+  }
+  if (restoredPages.length > 0) {
+    await restorePages(restoredPages);
+  }
+  for (const sig of restoredSignatures) {
+    await saveSignatureAsset(sig);
+  }
 
   onProgress?.('Khôi phục hoàn tất!', 1);
   return {

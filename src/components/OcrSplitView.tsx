@@ -855,6 +855,7 @@ export const OcrSplitView: React.FC<OcrSplitViewProps> = ({
             >
               <BlobImage
                 blob={page.processedBlob}
+                blobId={page.processedBlobId}
                 alt={`Bản quét trang ${pageNumber}`}
                 className="max-h-[calc(100dvh-260px)] lg:max-h-[calc(100dvh-220px)] max-w-full rounded-[3px] bg-white object-contain shadow-md ring-1 ring-black/10 dark:ring-white/10"
               />

@@ -33,6 +33,8 @@ import {
   type AutoCaptureSnapshot,
 } from '../utils/autoCapture';
 import { releaseCanvas, triggerHaptic } from '../utils/canvasMemory';
+import { formatVietnameseError } from '../utils/errorMessages';
+import { cloneToDetachedBlob } from '../utils/imageDecode';
 import { QuadEmaSmoother } from '../utils/quadSmoother';
 import { BlobImage } from './BlobImage';
 
@@ -40,7 +42,7 @@ export interface CapturedCameraItem {
   id: string;
   blob: Blob;
   detectedCorners?: QuadPoints;
-  /** Set when item is already composed on A4 (e.g. 2-side CCCD merge) */
+  /** Set when item is already composed on A4 (e.g. 2-side CCCD merge with independent Front & Back originals) */
   precomposed?: ComposeCccdOutput;
   label?: string;
 }
@@ -532,14 +534,55 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
       if (!ctx) return null;
 
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      return await new Promise<Blob | null>((resolve) =>
+      const rawBlob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
       );
+      if (!rawBlob) return null;
+      const { blob } = await cloneToDetachedBlob(rawBlob, 'image/jpeg');
+      return blob;
     } finally {
       // Immediately release backing buffer for Safari iOS RAM safety
       releaseCanvas(canvas);
     }
   }, []);
+
+  const composeTwoCccdSides = useCallback(
+    async (
+      front: { blob: Blob; corners?: QuadPoints },
+      back: { blob: Blob; corners?: QuadPoints }
+    ): Promise<CapturedCameraItem | null> => {
+      setComposingCccd(true);
+      try {
+        const composed = await visionClient.composeCccd({
+          front: { blob: front.blob, corners: front.corners, filter: 'auto-pro' },
+          back: { blob: back.blob, corners: back.corners, filter: 'auto-pro' },
+          useOnnx: useOnnxRef.current,
+          filter: 'auto-pro',
+          pageWidth: 1556,
+          pageHeight: 2200,
+        });
+
+        const cccdItem: CapturedCameraItem = {
+          id: `cccd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          blob: composed.processedBlob,
+          precomposed: composed,
+          label: 'CCCD 2 mặt',
+        };
+
+        setCccdFront(null);
+        setCaptured((prev) => [...prev, cccdItem]);
+        autoCapRef.current.notifyManualCapture(performance.now(), null);
+        flashToast(`Đã ghép 2 mặt CCCD lên trang A4 (${composed.durationMs}ms)`);
+        return cccdItem;
+      } catch (err) {
+        flashToast(formatVietnameseError(err, 'Lỗi ghép 2 mặt CCCD'));
+        return null;
+      } finally {
+        setComposingCccd(false);
+      }
+    },
+    [flashToast]
+  );
 
   const handleCapture = useCallback(
     async (triggeredBy: 'manual' | 'auto') => {
@@ -598,41 +641,13 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
             return;
           }
 
-          setComposingCccd(true);
-          try {
-            const composed = await visionClient.composeCccd({
-              frontBlob: existingFront.blob,
-              frontCorners: existingFront.corners,
-              backBlob: blob,
-              backCorners: currentQuad,
-              useOnnx: useOnnxRef.current,
-              filter: 'auto-pro',
-            });
-
-            const cccdItem: CapturedCameraItem = {
-              id: `cccd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-              blob: composed.processedBlob,
-              precomposed: composed,
-              label: 'CCCD 2 mặt',
-            };
-
-            setCccdFront(null);
-            setCaptured((prev) => [...prev, cccdItem]);
-            autoCapRef.current.notifyManualCapture(performance.now(), null);
-            flashToast(`Đã ghép 2 mặt CCCD lên trang A4 (${composed.durationMs}ms)`);
-          } catch (err) {
-            flashToast(
-              `Lỗi ghép 2 mặt CCCD: ${err instanceof Error ? err.message : 'Thử lại'}`
-            );
-          } finally {
-            setComposingCccd(false);
-          }
+          await composeTwoCccdSides(existingFront, { blob, corners: currentQuad });
         }
       } finally {
         captureBusyRef.current = false;
       }
     },
-    [cameraReady, grabFullResFrameBlob, onComplete, flashToast]
+    [cameraReady, composeTwoCccdSides, grabFullResFrameBlob, flashToast]
   );
 
   // Decoupled 60fps rAF UI loop + Thermally-Throttled AI Detection (8–10 FPS on Mobile, zero frame backlog!)
@@ -749,12 +764,49 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [cameraReady, handleCapture, onClose]);
 
-  const handleExternalCaptureFiles = (files: FileList | null, fromNativeHdr = false) => {
+  const handleExternalCaptureFiles = async (files: FileList | null, fromNativeHdr = false) => {
     if (!files || files.length === 0) return;
     triggerHaptic(10);
-    const additions: CapturedCameraItem[] = Array.from(files).map((file) => ({
+
+    // Immediately detach all File objects from iOS PHPicker sandbox into standalone memory Blobs
+    const detachedBlobs: Blob[] = [];
+    for (const file of Array.from(files)) {
+      try {
+        const { blob } = await cloneToDetachedBlob(file, file.type || 'image/jpeg');
+        detachedBlobs.push(blob);
+      } catch (err) {
+        flashToast(formatVietnameseError(err, 'Không thể đọc ảnh'));
+      }
+    }
+    if (detachedBlobs.length === 0) return;
+
+    // When in 2-side CCCD mode, pair Front + Back seamlessly from gallery or HDR camera!
+    if (modeRef.current === 'cccd') {
+      let idx = 0;
+      let frontPending = cccdFrontRef.current;
+      if (!frontPending && detachedBlobs.length > 0) {
+        frontPending = { blob: detachedBlobs[0] };
+        idx = 1;
+      }
+      if (frontPending && idx < detachedBlobs.length) {
+        const composedItem = await composeTwoCccdSides(frontPending, {
+          blob: detachedBlobs[idx],
+        });
+        if (composedItem && captured.length === 0) {
+          onComplete([composedItem], { openCropEditor: true });
+        }
+        return;
+      }
+      if (frontPending) {
+        setCccdFront(frontPending);
+        flashToast('Đã chọn MẶT TRƯỚC CCCD — Chọn tiếp ảnh MẶT SAU để ghép A4');
+      }
+      return;
+    }
+
+    const additions: CapturedCameraItem[] = detachedBlobs.map((blob) => ({
       id: `cap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      blob: file,
+      blob,
       label: fromNativeHdr ? '12MP HDR' : undefined,
     }));
     // Native 12MP HDR single photo goes straight into Flatbed Auto-Rectify v4 in 1 tap!
@@ -1310,7 +1362,11 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           <button
             type="button"
             disabled={captured.length === 0 || composingCccd}
-            onClick={() => onComplete(captured)}
+            onClick={() =>
+              onComplete(captured, {
+                openCropEditor: captured.length === 1 && Boolean(captured[0].precomposed),
+              })
+            }
             className="flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold text-white shadow-lg shadow-indigo-950/50 hover:bg-indigo-500 disabled:opacity-40 disabled:bg-slate-800 tabular-nums transition"
           >
             {captured.length > 0 && (
@@ -1401,7 +1457,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           multiple={captureMode !== 'single'}
           className="hidden"
           onChange={(e) => {
-            handleExternalCaptureFiles(e.target.files, false);
+            void handleExternalCaptureFiles(e.target.files, false);
             e.target.value = '';
           }}
         />
@@ -1414,7 +1470,7 @@ export const CameraScanner: React.FC<CameraScannerProps> = ({
           capture="environment"
           className="hidden"
           onChange={(e) => {
-            handleExternalCaptureFiles(e.target.files, true);
+            void handleExternalCaptureFiles(e.target.files, true);
             e.target.value = '';
           }}
         />

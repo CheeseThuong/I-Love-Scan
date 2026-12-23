@@ -1,13 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useObjectUrl } from '../hooks/useObjectUrl';
+import { useResilientObjectUrl } from '../hooks/useObjectUrl';
 
 interface BlobImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
   blob: Blob | null | undefined;
+  /** Optional immutable blobId for persistent WebKit-safe ObjectURL caching */
+  blobId?: string | null;
   /**
    * Performance & Anti-OOM Guardrail:
-   * Uses IntersectionObserver (default rootMargin: '200px') so ObjectURLs are ONLY
-   * allocated for thumbnails near the active viewport and immediately revoked via
-   * URL.revokeObjectURL() when scrolled out of range or unmounted.
+   * Uses IntersectionObserver (default rootMargin: '240px') so thumbnails in long
+   * galleries only mount `<img>` elements when approaching the viewport, while
+   * stable `blobId` URLs stay safely cached in `blobManager` without premature revocation.
    */
   lazy?: boolean;
   rootMargin?: string;
@@ -16,15 +18,22 @@ interface BlobImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>,
 
 export const BlobImage: React.FC<BlobImageProps> = ({
   blob,
+  blobId,
   lazy = false,
-  rootMargin = '200px',
+  rootMargin = '240px',
   fallback = null,
   alt = '',
   className,
+  onError,
   ...rest
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = useState(!lazy);
+  const retryCountRef = useRef(0);
+
+  useEffect(() => {
+    retryCountRef.current = 0;
+  }, [blob, blobId]);
 
   useEffect(() => {
     if (!lazy) {
@@ -40,8 +49,9 @@ export const BlobImage: React.FC<BlobImageProps> = ({
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
-        if (entry) {
-          setInView(entry.isIntersecting);
+        if (entry?.isIntersecting) {
+          // Once visible, keep rendered so iOS Safari scrolling never flashes broken thumbnails
+          setInView(true);
         }
       },
       { rootMargin }
@@ -52,7 +62,16 @@ export const BlobImage: React.FC<BlobImageProps> = ({
   }, [lazy, rootMargin]);
 
   const activeBlob = inView ? blob : null;
-  const objectUrl = useObjectUrl(activeBlob);
+  const { url: objectUrl, recover } = useResilientObjectUrl(activeBlob, blobId);
+
+  const handleImgError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
+    if (retryCountRef.current < 2) {
+      retryCountRef.current += 1;
+      void recover();
+      return;
+    }
+    onError?.(e);
+  };
 
   if (lazy) {
     return (
@@ -66,6 +85,7 @@ export const BlobImage: React.FC<BlobImageProps> = ({
             alt={alt}
             loading="lazy"
             decoding="async"
+            onError={handleImgError}
             className={className}
             {...rest}
           />
@@ -86,8 +106,8 @@ export const BlobImage: React.FC<BlobImageProps> = ({
     <img
       src={objectUrl}
       alt={alt}
-      loading="lazy"
-      decoding="async"
+      decoding="sync"
+      onError={handleImgError}
       className={className}
       {...rest}
     />

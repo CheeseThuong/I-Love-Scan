@@ -114,10 +114,23 @@ test.describe('Studio v5 — Desktop Redact/Sign Flatten & AI Vision Ollama Auto
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
+      let blob: Blob | null = null;
+      if (pages[0]?.processedBlobId && db.objectStoreNames.contains('blobs')) {
+        const rec: any = await new Promise((resolve, reject) => {
+          const tx = db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').get(pages[0].processedBlobId);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        if (rec?.bytes) {
+          blob = new Blob([rec.bytes], { type: rec.type || 'image/jpeg' });
+        }
+      }
       db.close();
-      const raw = pages[0].processedBlob;
-      const blob: Blob =
-        raw instanceof Blob ? raw : new Blob([raw.bytes], { type: raw.type || 'image/jpeg' });
+      if (!blob) {
+        const raw = pages[0].processedBlob;
+        blob = raw instanceof Blob ? raw : new Blob([raw.bytes], { type: raw.type || 'image/jpeg' });
+      }
       const url = URL.createObjectURL(blob);
       try {
         const image = await new Promise<HTMLImageElement>((resolve, reject) => {

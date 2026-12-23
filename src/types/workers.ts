@@ -1,5 +1,6 @@
 import type {
   CornerDetectionResult,
+  DetectionMethod,
   DocxExportOptions,
   FilterMode,
   ImageBatchExportOptions,
@@ -21,11 +22,46 @@ import type {
 export interface TransferableImage {
   buffer: ArrayBuffer;
   mimeType: string;
-  /** Set when transferring raw RGBA pixels for WebKit/Safari builds lacking Worker OffscreenCanvas */
+  /** Set when transferring raw RGBA pixels for WebKit/Safari builds lacking reliable Worker OffscreenCanvas */
   rawWidth?: number;
   rawHeight?: number;
+  /** True natural dimensions before any WebKit main-thread decode cap */
+  trueOriginalWidth?: number;
+  trueOriginalHeight?: number;
   encodeFormat?: ProcessedOutputFormat;
   encodeQuality?: number;
+}
+
+export interface CccdSideWireInput {
+  image: TransferableImage;
+  corners?: QuadPoints;
+  rotation?: RotationAngle;
+  filter?: FilterMode;
+  brightness?: number;
+  contrast?: number;
+  antiGlare?: number;
+  autoRectify?: boolean;
+}
+
+export interface CccdSideClientInput {
+  blob: Blob;
+  corners?: QuadPoints;
+  rotation?: RotationAngle;
+  filter?: FilterMode;
+  brightness?: number;
+  contrast?: number;
+  antiGlare?: number;
+  autoRectify?: boolean;
+}
+
+export interface CccdSideComposeMeta {
+  corners: QuadPoints;
+  detectionMethod: DetectionMethod;
+  detectionConfidence: number;
+  originalWidth: number;
+  originalHeight: number;
+  width: number;
+  height: number;
 }
 
 // ==================== VISION WORKER PROTOCOL ====================
@@ -45,6 +81,7 @@ export type VisionRequest =
         maxLongEdge: number;
         outputFormat?: ProcessedOutputFormat;
         outputQuality?: number;
+        preferRawOutput?: boolean;
       };
     }
   | {
@@ -53,6 +90,7 @@ export type VisionRequest =
       payload: {
         image: TransferableImage;
         useOnnx: boolean;
+        minAreaFraction?: number;
       };
     }
   | {
@@ -81,18 +119,21 @@ export type VisionRequest =
         maxLongEdge: number;
         outputFormat?: ProcessedOutputFormat;
         outputQuality?: number;
+        preferRawOutput?: boolean;
       };
     }
   | {
       id: string;
       type: 'compose-cccd';
       payload: {
-        frontImage: TransferableImage;
-        frontCorners?: QuadPoints;
-        backImage: TransferableImage;
-        backCorners?: QuadPoints;
+        front: CccdSideWireInput;
+        back: CccdSideWireInput;
         useOnnx: boolean;
-        filter: FilterMode;
+        defaultFilter: FilterMode;
+        pageRotation?: RotationAngle;
+        pageWidth?: number;
+        pageHeight?: number;
+        preferRawOutput?: boolean;
       };
     };
 
@@ -121,6 +162,10 @@ export interface WarpAndEnhanceWire {
 export interface ComposeCccdWire {
   processedImage: TransferableImage;
   thumbnailImage: TransferableImage;
+  frontProcessedImage: TransferableImage;
+  backProcessedImage: TransferableImage;
+  frontMeta: CccdSideComposeMeta;
+  backMeta: CccdSideComposeMeta;
   width: number;
   height: number;
   durationMs: number;
@@ -149,9 +194,18 @@ export interface WarpAndEnhanceOutput {
 }
 
 export interface ComposeCccdOutput {
+  /** Independent detached copy of the composed A4 sheet */
   originalBlob: Blob;
   processedBlob: Blob;
   thumbnailBlob: Blob;
+  /** Independent detached original source blobs for Front & Back cards */
+  frontOriginalBlob: Blob;
+  backOriginalBlob: Blob;
+  /** Warped + filtered ISO ID-1 card previews */
+  frontProcessedBlob: Blob;
+  backProcessedBlob: Blob;
+  frontMeta: CccdSideComposeMeta;
+  backMeta: CccdSideComposeMeta;
   width: number;
   height: number;
   durationMs: number;

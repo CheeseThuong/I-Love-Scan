@@ -52,8 +52,11 @@ import {
   duplicatePages,
   getNextPageOrder,
   getStorageStats,
+  listPagesForDocument,
   renameDocument,
   reorderPages,
+  resolveCccdSideSourceBlob,
+  resolvePageSourceBlob,
   restorePages,
   saveExportRecord,
   saveSignatureAsset,
@@ -61,6 +64,7 @@ import {
   updatePage,
 } from './db/scannerDb';
 import type {
+  CccdPageData,
   FilterMode,
   OcrEngineMode,
   OcrLanguage,
@@ -70,6 +74,7 @@ import type {
   SignatureAsset,
   VisionEngineStatus,
 } from './types/scanner';
+import type { ComposeCccdOutput } from './types/workers';
 import type {
   AiVisionConfig,
   AiVisionFriendlyErrorInfo,
@@ -87,16 +92,18 @@ const FALLBACK_AI_VISION_CONFIG: AiVisionConfig = {
 import { useTheme } from './hooks/useTheme';
 import { usePwaStatus } from './hooks/usePwaStatus';
 import { visionClient } from './services/workers/visionClient';
-import { ocrClient } from './services/workers/ocrClient';
-import { exportClient } from './services/workers/exportClient';
+import { formatVietnameseError } from './utils/errorMessages';
+import { cloneToDetachedBlob } from './utils/imageDecode';
 import { downloadBlob, formatBytes, formatDateTime } from './utils/format';
 import { suggestDocumentTitleFromOcr } from './utils/autoName';
 import { FULL_IMAGE_QUAD, cloneQuad } from './utils/geometry';
 import type { CapturedCameraItem } from './components/CameraScanner';
 import type { OcrJobProgress } from './components/OcrSplitView';
 import { PageGrid } from './components/PageGrid';
-import { QuickLookModal } from './components/QuickLookModal';
 
+const QuickLookModal = lazy(() =>
+  import('./components/QuickLookModal').then((m) => ({ default: m.QuickLookModal }))
+);
 const CameraScanner = lazy(() =>
   import('./components/CameraScanner').then((m) => ({ default: m.CameraScanner }))
 );
@@ -151,6 +158,7 @@ export function App() {
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('grid');
   const [primaryPageId, setPrimaryPageId] = useState<string | null>(null);
+  const [pendingPrimaryPageId, setPendingPrimaryPageId] = useState<string | null>(null);
   const [selectedPageIds, setSelectedPageIds] = useState<Set<string>>(() => new Set());
   const [selectionAnchorIndex, setSelectionAnchorIndex] = useState<number | null>(null);
   const [quickLookPageId, setQuickLookPageId] = useState<string | null>(null);
@@ -306,7 +314,7 @@ export function App() {
   const activePages = useLiveQuery(
     async () => {
       if (!activeDoc) return [] as ScannerPage[];
-      return scannerDb.pages.where('documentId').equals(activeDoc.id).sortBy('order');
+      return listPagesForDocument(activeDoc.id);
     },
     [activeDoc?.id],
     [] as ScannerPage[]
@@ -342,12 +350,18 @@ export function App() {
     setSelectedPageIds(new Set());
     setSelectionAnchorIndex(null);
     setQuickLookPageId(null);
+    setPendingPrimaryPageId(null);
   }, [activeDoc?.id]);
 
   // Keep primaryPageId & selectedPageIds pruned against live pages
   useEffect(() => {
     const validIds = new Set(activePages.map((p) => p.id));
-    if (activePages.length > 0 && (!primaryPageId || !validIds.has(primaryPageId))) {
+    if (pendingPrimaryPageId) {
+      if (validIds.has(pendingPrimaryPageId)) {
+        setPrimaryPageId(pendingPrimaryPageId);
+        setPendingPrimaryPageId(null);
+      }
+    } else if (activePages.length > 0 && (!primaryPageId || !validIds.has(primaryPageId))) {
       setPrimaryPageId(activePages[0].id);
     } else if (activePages.length === 0) {
       setPrimaryPageId(null);
@@ -361,13 +375,17 @@ export function App() {
       }
       return changed ? next : prev;
     });
-  }, [activePages, primaryPageId]);
+  }, [activePages, primaryPageId, pendingPrimaryPageId]);
 
   const primaryPageIndex = useMemo(() => {
     if (activePages.length === 0) return -1;
+    if (pendingPrimaryPageId) {
+      const pendingIdx = activePages.findIndex((p) => p.id === pendingPrimaryPageId);
+      return pendingIdx;
+    }
     const idx = activePages.findIndex((p) => p.id === primaryPageId);
     return idx >= 0 ? idx : 0;
-  }, [activePages, primaryPageId]);
+  }, [activePages, primaryPageId, pendingPrimaryPageId]);
 
   const primaryPage = primaryPageIndex >= 0 ? activePages[primaryPageIndex] : null;
 
@@ -535,14 +553,15 @@ export function App() {
           if (!firstAddedId) firstAddedId = newPage.id;
         }
 
-        if (firstAddedId) setPrimaryPageId(firstAddedId);
+        if (firstAddedId) {
+          setPendingPrimaryPageId(firstAddedId);
+          setPrimaryPageId(firstAddedId);
+        }
         const status = await visionClient.getStatus();
         setVisionStatus(status);
         toast.success(`Đã nhập ${items.length} trang vào "${doc.title}".`);
       } catch (err) {
-        toast.error(
-          `Lỗi xử lý ảnh: ${err instanceof Error ? err.message : 'Không xác định'}`
-        );
+        toast.error(formatVietnameseError(err, 'Lỗi xử lý ảnh'));
       } finally {
         setPendingSkeletonCount(0);
         setProgressHud(null);
@@ -551,13 +570,114 @@ export function App() {
     [ensureActiveDocument, useOnnx]
   );
 
+  const buildCccdPageFromComposed = useCallback(
+    (
+      composed: ComposeCccdOutput,
+      docId: string,
+      order: number,
+      filter: FilterMode = 'auto-pro'
+    ): ScannerPage => {
+      const now = Date.now();
+      const cccdData: CccdPageData = {
+        front: {
+          originalBlobId: createId('blob'),
+          originalBlob: composed.frontOriginalBlob,
+          processedBlobId: createId('blob'),
+          processedBlob: composed.frontProcessedBlob,
+          originalWidth: composed.frontMeta.originalWidth,
+          originalHeight: composed.frontMeta.originalHeight,
+          corners: cloneQuad(composed.frontMeta.corners),
+          detectionMethod: composed.frontMeta.detectionMethod,
+          detectionConfidence: composed.frontMeta.detectionConfidence,
+          rotation: 0,
+          filter,
+          brightness: 0,
+          contrast: 0,
+          antiGlare: 50,
+          autoRectify: true,
+        },
+        back: {
+          originalBlobId: createId('blob'),
+          originalBlob: composed.backOriginalBlob,
+          processedBlobId: createId('blob'),
+          processedBlob: composed.backProcessedBlob,
+          originalWidth: composed.backMeta.originalWidth,
+          originalHeight: composed.backMeta.originalHeight,
+          corners: cloneQuad(composed.backMeta.corners),
+          detectionMethod: composed.backMeta.detectionMethod,
+          detectionConfidence: composed.backMeta.detectionConfidence,
+          rotation: 0,
+          filter,
+          brightness: 0,
+          contrast: 0,
+          antiGlare: 50,
+          autoRectify: true,
+        },
+        layout: {
+          pageWidth: composed.width || 1556,
+          pageHeight: composed.height || 2200,
+          cardAspectRatio: 85.6 / 53.98,
+          syncFilters: true,
+        },
+      };
+
+      return {
+        id: createId('pg'),
+        documentId: docId,
+        order,
+        pageKind: 'cccd',
+        cccd: cccdData,
+        originalBlob: composed.originalBlob,
+        processedBlob: composed.processedBlob,
+        thumbnailBlob: composed.thumbnailBlob,
+        originalWidth: composed.width,
+        originalHeight: composed.height,
+        width: composed.width,
+        height: composed.height,
+        corners: cloneQuad(FULL_IMAGE_QUAD),
+        detectionMethod: 'full-frame',
+        detectionConfidence: 1,
+        autoRectify: true,
+        sourceLabel: 'CCCD 2 mặt A4',
+        rectification: {
+          autoRectified: true,
+          trueAspectMethod: 'zhang-he',
+          realAspectRatio: Number(
+            (composed.width / Math.max(1, composed.height)).toFixed(3)
+          ),
+          snappedPaperLabel: 'A4 dọc',
+          dewarped: false,
+          dewarpMaxBowPx: 0,
+          orientationRotated90: false,
+          deskewAngleDeg: 0,
+          illuminationFlattened: true,
+        },
+        filter,
+        brightness: 0,
+        contrast: 0,
+        antiGlare: 50,
+        rotation: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+    },
+    []
+  );
+
   const handleImportFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
-      const doc = await ensureActiveDocument();
-      const queue: Array<{ blob: Blob; isFromPdf?: boolean; sourceLabel?: string }> = [];
+      // Immediately copy raw File bytes BEFORE any await (e.g. IndexedDB doc creation),
+      // preventing iOS Safari PHPicker temporary sandbox files from vanishing (`NotFoundError`).
+      const stagedFiles: Array<{
+        name: string;
+        isPdf: boolean;
+        isImage: boolean;
+        shortBase: string;
+        detachedBlob: Blob;
+      }> = [];
 
       try {
         for (const file of files) {
@@ -565,51 +685,67 @@ export function App() {
             file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
           const isImage =
             file.type.startsWith('image/') ||
-            /\.(jpe?g|png|webp|bmp|gif)$/i.test(file.name);
+            /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i.test(file.name);
+          if (!isPdf && !isImage) continue;
           const shortBase = file.name.replace(/\.[^.]+$/, '').slice(0, 18);
-
-          if (isPdf) {
-            setPendingSkeletonCount((c) => Math.max(c, 3));
-            setProgressHud({
-              title: `Đang tách trang PDF: ${file.name}`,
-              detail: 'Đang dựng trang bằng pdfjs-dist worker...',
-              progress: 0.08,
-            });
-            const { renderPdfToBlobs } = await import('./services/pdfImport');
-            const pdfBlobs = await renderPdfToBlobs(file, ({ currentPage, totalPages }) => {
-              setPendingSkeletonCount(totalPages);
-              setProgressHud({
-                title: `Đang dựng PDF (${currentPage} / ${totalPages})`,
-                detail: file.name,
-                progress: currentPage / Math.max(1, totalPages),
-              });
-            });
-            pdfBlobs.forEach((b, pIdx) => {
-              queue.push({
-                blob: b,
-                isFromPdf: true,
-                sourceLabel: `${shortBase} p${pIdx + 1}`,
-              });
-            });
-          } else if (isImage) {
-            queue.push({ blob: file, isFromPdf: false, sourceLabel: shortBase });
-          }
+          const { blob: detachedBlob } = await cloneToDetachedBlob(
+            file,
+            isPdf ? 'application/pdf' : file.type || 'image/jpeg'
+          );
+          stagedFiles.push({ name: file.name, isPdf, isImage, shortBase, detachedBlob });
         }
 
-        if (queue.length === 0) {
+        if (stagedFiles.length === 0) {
           setPendingSkeletonCount(0);
           setProgressHud(null);
           toast.error('Chỉ hỗ trợ định dạng ảnh (JPG, PNG, WebP) và PDF.');
           return;
         }
 
+        const doc = await ensureActiveDocument();
+        const queue: Array<{ blob: Blob; isFromPdf?: boolean; sourceLabel?: string }> = [];
+
+        for (const item of stagedFiles) {
+          if (item.isPdf) {
+            setPendingSkeletonCount((c) => Math.max(c, 3));
+            setProgressHud({
+              title: `Đang tách trang PDF: ${item.name}`,
+              detail: 'Đang dựng trang bằng pdfjs-dist worker...',
+              progress: 0.08,
+            });
+            const { renderPdfToBlobs } = await import('./services/pdfImport');
+            const pdfBlobs = await renderPdfToBlobs(
+              item.detachedBlob,
+              ({ currentPage, totalPages }) => {
+                setPendingSkeletonCount(totalPages);
+                setProgressHud({
+                  title: `Đang dựng PDF (${currentPage} / ${totalPages})`,
+                  detail: item.name,
+                  progress: currentPage / Math.max(1, totalPages),
+                });
+              }
+            );
+            pdfBlobs.forEach((b, pIdx) => {
+              queue.push({
+                blob: b,
+                isFromPdf: true,
+                sourceLabel: `${item.shortBase} p${pIdx + 1}`,
+              });
+            });
+          } else if (item.isImage) {
+            queue.push({
+              blob: item.detachedBlob,
+              isFromPdf: false,
+              sourceLabel: item.shortBase,
+            });
+          }
+        }
+
         await ingestBlobs(queue, doc);
       } catch (err) {
         setPendingSkeletonCount(0);
         setProgressHud(null);
-        toast.error(
-          `Không thể đọc tệp: ${err instanceof Error ? err.message : 'Lỗi không xác định'}`
-        );
+        toast.error(formatVietnameseError(err, 'Không thể đọc tệp'));
       }
     },
     [ensureActiveDocument, ingestBlobs]
@@ -631,41 +767,12 @@ export function App() {
 
       for (const item of capturedItems) {
         if (item.precomposed) {
-          const now = Date.now();
-          const cccdPage: ScannerPage = {
-            id: createId('pg'),
-            documentId: doc.id,
-            order: nextOrder++,
-            originalBlob: item.precomposed.originalBlob,
-            processedBlob: item.precomposed.processedBlob,
-            thumbnailBlob: item.precomposed.thumbnailBlob,
-            originalWidth: item.precomposed.width,
-            originalHeight: item.precomposed.height,
-            width: item.precomposed.width,
-            height: item.precomposed.height,
-            corners: cloneQuad(FULL_IMAGE_QUAD),
-            detectionMethod: 'full-frame',
-            detectionConfidence: 1,
-            autoRectify: true,
-            rectification: {
-              autoRectified: true,
-              trueAspectMethod: 'zhang-he',
-              realAspectRatio: Number((item.precomposed.width / Math.max(1, item.precomposed.height)).toFixed(3)),
-              snappedPaperLabel: 'A4 dọc',
-              dewarped: false,
-              dewarpMaxBowPx: 0,
-              orientationRotated90: false,
-              deskewAngleDeg: 0,
-              illuminationFlattened: true,
-            },
-            filter: 'auto-pro',
-            brightness: 0,
-            contrast: 0,
-            antiGlare: 50,
-            rotation: 0,
-            createdAt: now,
-            updatedAt: now,
-          };
+          const cccdPage = buildCccdPageFromComposed(
+            item.precomposed,
+            doc.id,
+            nextOrder++,
+            'auto-pro'
+          );
           await addPage(cccdPage);
           if (!firstAddedId) firstAddedId = cccdPage.id;
           precomposedCount++;
@@ -677,18 +784,21 @@ export function App() {
       if (rawItems.length > 0) {
         await ingestBlobs(rawItems, doc);
       } else if (precomposedCount > 0) {
-        if (firstAddedId) setPrimaryPageId(firstAddedId);
+        if (firstAddedId) {
+          setPendingPrimaryPageId(firstAddedId);
+          setPrimaryPageId(firstAddedId);
+        }
         toast.success(`Đã lưu ${precomposedCount} trang ghép 2 mặt CCCD.`);
       }
 
       if (options?.openCropEditor) {
-        setCropInitialMode('crop');
+        setCropInitialMode(precomposedCount > 0 ? 'enhance' : 'crop');
         setActiveTab('crop');
       } else {
         setActiveTab('grid');
       }
     },
-    [ensureActiveDocument, ingestBlobs]
+    [buildCccdPageFromComposed, ensureActiveDocument, ingestBlobs]
   );
 
   // ==================== GLOBAL DRAG & DROP FILES ====================
@@ -751,6 +861,114 @@ export function App() {
     [activePages, pushUndo]
   );
 
+  const recomposeCccdPageRecord = useCallback(
+    async (
+      page: ScannerPage,
+      overrides: {
+        filter?: FilterMode;
+        brightness?: number;
+        contrast?: number;
+        antiGlare?: number;
+        rotation?: RotationAngle;
+        redetectCorners?: boolean;
+      }
+    ) => {
+      if (!page.cccd) return null;
+      const [frontSource, backSource] = await Promise.all([
+        resolveCccdSideSourceBlob(page.cccd.front, page),
+        resolveCccdSideSourceBlob(page.cccd.back, page),
+      ]);
+
+      const nextFrontFilter = overrides.filter ?? page.cccd.front.filter;
+      const nextBackFilter = overrides.filter ?? page.cccd.back.filter;
+      const nextFrontBrightness = overrides.brightness ?? page.cccd.front.brightness;
+      const nextBackBrightness = overrides.brightness ?? page.cccd.back.brightness;
+      const nextFrontContrast = overrides.contrast ?? page.cccd.front.contrast;
+      const nextBackContrast = overrides.contrast ?? page.cccd.back.contrast;
+      const nextFrontAntiGlare = overrides.antiGlare ?? page.cccd.front.antiGlare;
+      const nextBackAntiGlare = overrides.antiGlare ?? page.cccd.back.antiGlare;
+      const nextPageRotation = overrides.rotation ?? page.rotation;
+
+      const composed = await visionClient.composeCccd({
+        front: {
+          blob: frontSource,
+          corners: overrides.redetectCorners ? undefined : page.cccd.front.corners,
+          rotation: page.cccd.front.rotation,
+          filter: nextFrontFilter,
+          brightness: nextFrontBrightness,
+          contrast: nextFrontContrast,
+          antiGlare: nextFrontAntiGlare,
+          autoRectify: page.cccd.front.autoRectify,
+        },
+        back: {
+          blob: backSource,
+          corners: overrides.redetectCorners ? undefined : page.cccd.back.corners,
+          rotation: page.cccd.back.rotation,
+          filter: nextBackFilter,
+          brightness: nextBackBrightness,
+          contrast: nextBackContrast,
+          antiGlare: nextBackAntiGlare,
+          autoRectify: page.cccd.back.autoRectify,
+        },
+        useOnnx,
+        filter: overrides.filter ?? page.filter,
+        pageRotation: nextPageRotation,
+        pageWidth: page.cccd.layout?.pageWidth || 1556,
+        pageHeight: page.cccd.layout?.pageHeight || 2200,
+      });
+
+      const nextCccd: CccdPageData = {
+        front: {
+          ...page.cccd.front,
+          originalBlob: composed.frontOriginalBlob,
+          processedBlobId: createId('blob'),
+          processedBlob: composed.frontProcessedBlob,
+          corners: cloneQuad(composed.frontMeta.corners),
+          detectionMethod: composed.frontMeta.detectionMethod,
+          detectionConfidence: composed.frontMeta.detectionConfidence,
+          filter: nextFrontFilter,
+          brightness: nextFrontBrightness,
+          contrast: nextFrontContrast,
+          antiGlare: nextFrontAntiGlare,
+        },
+        back: {
+          ...page.cccd.back,
+          originalBlob: composed.backOriginalBlob,
+          processedBlobId: createId('blob'),
+          processedBlob: composed.backProcessedBlob,
+          corners: cloneQuad(composed.backMeta.corners),
+          detectionMethod: composed.backMeta.detectionMethod,
+          detectionConfidence: composed.backMeta.detectionConfidence,
+          filter: nextBackFilter,
+          brightness: nextBackBrightness,
+          contrast: nextBackContrast,
+          antiGlare: nextBackAntiGlare,
+        },
+        layout: {
+          pageWidth: page.cccd.layout?.pageWidth || 1556,
+          pageHeight: page.cccd.layout?.pageHeight || 2200,
+          cardAspectRatio: page.cccd.layout?.cardAspectRatio || 85.6 / 53.98,
+          syncFilters: page.cccd.layout?.syncFilters ?? true,
+        },
+      };
+
+      await updatePage(page.id, {
+        filter: overrides.filter ?? page.filter,
+        brightness: overrides.brightness ?? page.brightness,
+        contrast: overrides.contrast ?? page.contrast,
+        antiGlare: overrides.antiGlare ?? page.antiGlare ?? 50,
+        rotation: nextPageRotation,
+        processedBlob: composed.processedBlob,
+        thumbnailBlob: composed.thumbnailBlob,
+        width: composed.width,
+        height: composed.height,
+        cccd: nextCccd,
+      });
+      return composed;
+    },
+    [useOnnx]
+  );
+
   const handleRotatePages = useCallback(
     async (pageIds: string[]) => {
       const targets = activePages.filter((p) => pageIds.includes(p.id));
@@ -767,8 +985,13 @@ export function App() {
             progress: (i + 0.5) / targets.length,
           });
           const nextRot = ((page.rotation + 90) % 360) as RotationAngle;
+          if (page.pageKind === 'cccd' && page.cccd) {
+            await recomposeCccdPageRecord(page, { rotation: nextRot });
+            continue;
+          }
+          const sourceBlob = await resolvePageSourceBlob(page);
           const result = await visionClient.warpAndEnhance({
-            originalBlob: page.originalBlob,
+            originalBlob: sourceBlob,
             corners: page.corners,
             autoRectify: page.autoRectify ?? true,
             filter: page.filter,
@@ -787,12 +1010,12 @@ export function App() {
           });
         }
       } catch (err) {
-        toast.error(`Lỗi xoay ảnh: ${err instanceof Error ? err.message : ''}`);
+        toast.error(formatVietnameseError(err, 'Lỗi xoay ảnh'));
       } finally {
         setProgressHud(null);
       }
     },
-    [activePages, pushUndo]
+    [activePages, pushUndo, recomposeCccdPageRecord]
   );
 
   const handleDeletePagesWithUndo = useCallback(
@@ -853,9 +1076,21 @@ export function App() {
             progress: (i + 0.35) / targets.length,
           });
 
-          const det = await visionClient.detectCorners(page.originalBlob, useOnnx);
+          if (page.pageKind === 'cccd' && page.cccd) {
+            await recomposeCccdPageRecord(page, {
+              filter: 'auto-pro',
+              brightness: 0,
+              contrast: 0,
+              antiGlare: 50,
+              redetectCorners: true,
+            });
+            continue;
+          }
+
+          const sourceBlob = await resolvePageSourceBlob(page);
+          const det = await visionClient.detectCorners(sourceBlob, useOnnx);
           const result = await visionClient.warpAndEnhance({
-            originalBlob: page.originalBlob,
+            originalBlob: sourceBlob,
             corners: det.corners,
             autoRectify: true,
             filter: 'auto-pro',
@@ -891,14 +1126,12 @@ export function App() {
           );
         }
       } catch (err) {
-        toast.error(
-          `Lỗi xử lý lại trang: ${err instanceof Error ? err.message : 'Không xác định'}`
-        );
+        toast.error(formatVietnameseError(err, 'Lỗi xử lý lại trang'));
       } finally {
         setProgressHud(null);
       }
     },
-    [activePages, pushUndo, useOnnx]
+    [activePages, pushUndo, recomposeCccdPageRecord, useOnnx]
   );
 
   const handleBatchFilterPages = useCallback(
@@ -915,8 +1148,13 @@ export function App() {
             detail: `Đang xử lý trong OpenCV Worker...`,
             progress: (i + 0.5) / targets.length,
           });
+          if (page.pageKind === 'cccd' && page.cccd) {
+            await recomposeCccdPageRecord(page, { filter });
+            continue;
+          }
+          const sourceBlob = await resolvePageSourceBlob(page);
           const result = await visionClient.warpAndEnhance({
-            originalBlob: page.originalBlob,
+            originalBlob: sourceBlob,
             corners: page.corners,
             autoRectify: page.autoRectify ?? true,
             filter,
@@ -936,12 +1174,12 @@ export function App() {
         }
         toast.success(`Đã áp bộ lọc cho ${targets.length} trang.`);
       } catch (err) {
-        toast.error(`Lỗi áp bộ lọc: ${err instanceof Error ? err.message : ''}`);
+        toast.error(formatVietnameseError(err, 'Lỗi áp bộ lọc'));
       } finally {
         setProgressHud(null);
       }
     },
-    [activePages, pushUndo]
+    [activePages, pushUndo, recomposeCccdPageRecord]
   );
 
   const handleApplyToneAndFilterToAllPages = useCallback(
@@ -962,8 +1200,18 @@ export function App() {
             detail: 'Đang đồng bộ bộ lọc & ánh sáng trong OpenCV Worker...',
             progress: (i + 0.5) / activePages.length,
           });
+          if (page.pageKind === 'cccd' && page.cccd) {
+            await recomposeCccdPageRecord(page, {
+              filter: settings.filter,
+              brightness: settings.brightness,
+              contrast: settings.contrast,
+              antiGlare: settings.antiGlare,
+            });
+            continue;
+          }
+          const sourceBlob = await resolvePageSourceBlob(page);
           const result = await visionClient.warpAndEnhance({
-            originalBlob: page.originalBlob,
+            originalBlob: sourceBlob,
             corners: page.corners,
             autoRectify: page.autoRectify ?? true,
             filter: settings.filter,
@@ -986,12 +1234,12 @@ export function App() {
         }
         toast.success(`Đã áp dụng thiết lập cho toàn bộ ${activePages.length} trang.`);
       } catch (err) {
-        toast.error(`Lỗi áp dụng hàng loạt: ${err instanceof Error ? err.message : ''}`);
+        toast.error(formatVietnameseError(err, 'Lỗi áp dụng hàng loạt'));
       } finally {
         setProgressHud(null);
       }
     },
-    [activePages, pushUndo]
+    [activePages, pushUndo, recomposeCccdPageRecord]
   );
 
   const handleDuplicatePages = useCallback(
@@ -1017,6 +1265,7 @@ export function App() {
       });
 
       try {
+        const { exportClient } = await import('./services/workers/exportClient');
         const output = await exportClient.exportPdf(
           selected.map((p) => ({
             id: p.id,
@@ -1080,7 +1329,7 @@ export function App() {
           `Đã trích xuất "${output.fileName}" (${formatBytes(output.blob.size)}).`
         );
       } catch (err) {
-        toast.error(`Lỗi trích xuất PDF: ${err instanceof Error ? err.message : ''}`);
+        toast.error(formatVietnameseError(err, 'Lỗi trích xuất PDF'));
       } finally {
         setProgressHud(null);
       }
@@ -1093,61 +1342,37 @@ export function App() {
       const doc = await ensureActiveDocument();
       setProgressHud({
         title: 'Đang ghép 2 mặt CCCD lên trang A4',
-        detail: 'OpenCV cắt phẳng chuẩn ISO 7810 ID-1...',
+        detail: 'OpenCV cắt phẳng chuẩn ISO 7810 ID-1 (1556×2200)...',
         progress: 0.45,
       });
       try {
         const composed = await visionClient.composeCccd({
-          frontBlob,
-          backBlob,
+          front: { blob: frontBlob, filter: 'auto-pro' },
+          back: { blob: backBlob, filter: 'auto-pro' },
           useOnnx,
           filter: 'auto-pro',
+          pageWidth: 1556,
+          pageHeight: 2200,
         });
         const nextOrder = await getNextPageOrder(doc.id);
-        const now = Date.now();
-        const cccdPage: ScannerPage = {
-          id: createId('pg'),
-          documentId: doc.id,
-          order: nextOrder,
-          originalBlob: composed.originalBlob,
-          processedBlob: composed.processedBlob,
-          thumbnailBlob: composed.thumbnailBlob,
-          originalWidth: composed.width,
-          originalHeight: composed.height,
-          width: composed.width,
-          height: composed.height,
-          corners: cloneQuad(FULL_IMAGE_QUAD),
-          detectionMethod: 'full-frame',
-          detectionConfidence: 1,
-          autoRectify: true,
-          sourceLabel: 'CCCD 2 mặt A4',
-          rectification: {
-            autoRectified: true,
-            trueAspectMethod: 'zhang-he',
-            realAspectRatio: Number((composed.width / Math.max(1, composed.height)).toFixed(3)),
-            snappedPaperLabel: 'A4 dọc',
-            dewarped: false,
-            dewarpMaxBowPx: 0,
-            orientationRotated90: false,
-            deskewAngleDeg: 0,
-            illuminationFlattened: true,
-          },
-          filter: 'magic-color',
-          brightness: 0,
-          contrast: 0,
-          rotation: 0,
-          createdAt: now,
-          updatedAt: now,
-        };
+        const cccdPage = buildCccdPageFromComposed(composed, doc.id, nextOrder, 'auto-pro');
         await addPage(cccdPage);
+        setSelectedPageIds(new Set());
+        setPendingPrimaryPageId(cccdPage.id);
         setPrimaryPageId(cccdPage.id);
-        setActiveTab('grid');
-        toast.success(`Đã tạo trang ghép 2 mặt CCCD A4 (${composed.durationMs}ms).`);
+        setCropInitialMode('enhance');
+        setActiveTab('crop');
+        toast.success(
+          `Đã ghép 2 mặt CCCD lên A4 (${composed.width}×${composed.height}) — Bạn có thể chỉnh riêng 4 góc Mặt trước / Mặt sau.`
+        );
+      } catch (err) {
+        toast.error(formatVietnameseError(err, 'Lỗi ghép 2 mặt CCCD'));
+        throw err;
       } finally {
         setProgressHud(null);
       }
     },
-    [ensureActiveDocument, useOnnx]
+    [buildCccdPageFromComposed, ensureActiveDocument, useOnnx]
   );
 
   const handleComposeCccdSelected = useCallback(
@@ -1155,7 +1380,15 @@ export function App() {
       const front = activePages.find((p) => p.id === frontId);
       const back = activePages.find((p) => p.id === backId);
       if (!front || !back) return;
-      await handleComposeCccdBlobs(front.originalBlob, back.originalBlob);
+      try {
+        const [frontSource, backSource] = await Promise.all([
+          resolvePageSourceBlob(front),
+          resolvePageSourceBlob(back),
+        ]);
+        await handleComposeCccdBlobs(frontSource, backSource);
+      } catch (err) {
+        toast.error(formatVietnameseError(err, 'Không thể ghép 2 mặt CCCD'));
+      }
     },
     [activePages, handleComposeCccdBlobs]
   );
@@ -1276,7 +1509,9 @@ export function App() {
 
         // For AI Vision handwriting: never feed hard B&W binary image; preserve full blue-pen color
         const aiVisionInputBlob =
-          page.filter === 'document-bw' ? page.originalBlob : page.processedBlob;
+          page.filter === 'document-bw'
+            ? await resolvePageSourceBlob(page)
+            : page.processedBlob;
 
         const output =
           mode === 'ai-vision' && aiMod
@@ -1285,12 +1520,16 @@ export function App() {
                 autoOrient: false,
                 onProgress,
               })
-            : await ocrClient.recognize(page.processedBlob, lang, {
-                engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
-                autoOrient: ocrAutoOrient,
-                enableHandwritingVietOcr: handwritingVietOcr,
-                onProgress,
-              });
+            : await (await import('./services/workers/ocrClient')).ocrClient.recognize(
+                page.processedBlob,
+                lang,
+                {
+                  engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
+                  autoOrient: ocrAutoOrient,
+                  enableHandwritingVietOcr: handwritingVietOcr,
+                  onProgress,
+                }
+              );
 
         const { result, rotatedBlob, rotatedThumbnailBlob } = output;
         const pageChanges: Partial<ScannerPage> = {
@@ -1322,7 +1561,7 @@ export function App() {
           setAiVisionSettingsOpen(true);
           toast.info(err.message);
         } else {
-          toast.error(`Lỗi OCR: ${err instanceof Error ? err.message : 'Không xác định'}`);
+          toast.error(formatVietnameseError(err, 'Lỗi nhận diện chữ (OCR)'));
         }
       } finally {
         setOcrRunning(false);
@@ -1414,7 +1653,8 @@ export function App() {
             });
           };
 
-          const batchAiBlob = p.filter === 'document-bw' ? p.originalBlob : p.processedBlob;
+          const batchAiBlob =
+            p.filter === 'document-bw' ? await resolvePageSourceBlob(p) : p.processedBlob;
           const output =
             aiEngine !== null
               ? await aiEngine.recognize(batchAiBlob, {
@@ -1422,12 +1662,16 @@ export function App() {
                   autoOrient: false,
                   onProgress,
                 })
-              : await ocrClient.recognize(p.processedBlob, lang, {
-                  engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
-                  autoOrient: ocrAutoOrient,
-                  enableHandwritingVietOcr: handwritingVietOcr,
-                  onProgress,
-                });
+              : await (await import('./services/workers/ocrClient')).ocrClient.recognize(
+                  p.processedBlob,
+                  lang,
+                  {
+                    engine: mode === 'paddle-onnx' ? 'paddle-onnx' : 'tesseract',
+                    autoOrient: ocrAutoOrient,
+                    enableHandwritingVietOcr: handwritingVietOcr,
+                    onProgress,
+                  }
+                );
 
           const { result, rotatedBlob, rotatedThumbnailBlob } = output;
           const pageChanges: Partial<ScannerPage> = {
@@ -1456,7 +1700,7 @@ export function App() {
         } else if (aiMod && err instanceof aiMod.AiVisionNotConfiguredError) {
           setAiVisionSettingsOpen(true);
         } else {
-          toast.error(`Lỗi OCR hàng loạt: ${err instanceof Error ? err.message : ''}`);
+          toast.error(formatVietnameseError(err, 'Lỗi nhận diện OCR hàng loạt'));
         }
       } finally {
         setOcrRunning(false);
@@ -1484,6 +1728,7 @@ export function App() {
       progress: 0.15,
     });
     try {
+      const { exportClient } = await import('./services/workers/exportClient');
       const output = await exportClient.exportDocx(
         activePages.map((p) => ({
           id: p.id,
@@ -1521,7 +1766,7 @@ export function App() {
       downloadBlob(output.blob, output.fileName);
       toast.success(`Đã xuất "${output.fileName}" (${formatBytes(output.blob.size)}).`);
     } catch (err) {
-      toast.error(`Lỗi xuất Word: ${err instanceof Error ? err.message : ''}`);
+      toast.error(formatVietnameseError(err, 'Lỗi xuất Word'));
     } finally {
       setProgressHud(null);
     }
@@ -1535,6 +1780,7 @@ export function App() {
       progress: 0.15,
     });
     try {
+      const { exportClient } = await import('./services/workers/exportClient');
       const output = await exportClient.exportPdf(
         activePages.map((p) => ({
           id: p.id,
@@ -1597,7 +1843,7 @@ export function App() {
         `Đã xuất Searchable PDF "${output.fileName}" (${formatBytes(output.blob.size)}).`
       );
     } catch (err) {
-      toast.error(`Lỗi xuất Searchable PDF: ${err instanceof Error ? err.message : ''}`);
+      toast.error(formatVietnameseError(err, 'Lỗi xuất Searchable PDF'));
     } finally {
       setProgressHud(null);
     }
@@ -2462,8 +2708,15 @@ export function App() {
         multiple
         className="hidden"
         onChange={(e) => {
-          if (e.target.files) void handleImportFiles(e.target.files);
-          e.target.value = '';
+          const inputEl = e.currentTarget;
+          const picked = inputEl.files ? Array.from(inputEl.files) : [];
+          if (picked.length > 0) {
+            void handleImportFiles(picked).finally(() => {
+              inputEl.value = '';
+            });
+          } else {
+            inputEl.value = '';
+          }
         }}
       />
 
@@ -2505,25 +2758,27 @@ export function App() {
 
       {/* Apple Preview Quick Look Fullscreen Modal (Space) */}
       {quickLookPageId && activePages.length > 0 && (
-        <QuickLookModal
-          pages={activePages}
-          activePageId={quickLookPageId}
-          onChangePage={(id) => {
-            setQuickLookPageId(id);
-            setPrimaryPageId(id);
-          }}
-          onClose={() => setQuickLookPageId(null)}
-          onRotate={(p) => void handleRotatePages([p.id])}
-          onReprocess={(p) => void handleReprocessPages([p.id])}
-          onOpenCrop={(id) => {
-            setPrimaryPageId(id);
-            setActiveTab('crop');
-          }}
-          onOpenOcr={(id) => {
-            setPrimaryPageId(id);
-            setActiveTab('ocr');
-          }}
-        />
+        <Suspense fallback={null}>
+          <QuickLookModal
+            pages={activePages}
+            activePageId={quickLookPageId}
+            onChangePage={(id) => {
+              setQuickLookPageId(id);
+              setPrimaryPageId(id);
+            }}
+            onClose={() => setQuickLookPageId(null)}
+            onRotate={(p) => void handleRotatePages([p.id])}
+            onReprocess={(p) => void handleReprocessPages([p.id])}
+            onOpenCrop={(id) => {
+              setPrimaryPageId(id);
+              setActiveTab('crop');
+            }}
+            onOpenOcr={(id) => {
+              setPrimaryPageId(id);
+              setActiveTab('ocr');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Global Desktop Drag & Drop Overlay */}

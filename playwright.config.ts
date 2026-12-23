@@ -47,7 +47,7 @@ export default defineConfig({
     },
     {
       name: 'iphone-15-pro',
-      testMatch: /mobile-full\.spec\.ts/,
+      testMatch: /(mobile-full|ios-webkit-cccd)\.spec\.ts/,
       use: {
         browserName: 'webkit',
         viewport: { width: 390, height: 844 },

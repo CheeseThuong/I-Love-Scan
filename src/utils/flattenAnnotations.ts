@@ -9,6 +9,7 @@ import type {
 } from '../types/scanner';
 import { releaseCanvas } from './canvasMemory';
 import { THUMBNAIL_LONG_EDGE } from './geometry';
+import { decodeBlobToHtmlImage } from './imageDecode';
 
 /**
  * Pure 2-pass separable box blur over an RGBA ImageData region (cross-browser safe,
@@ -214,17 +215,7 @@ export function scrubRedactedOcrResult(
 }
 
 async function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
-  const url = URL.createObjectURL(blob);
-  try {
-    return await new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('Không thể giải mã ảnh để làm phẳng che mờ/chữ ký.'));
-      img.src = url;
-    });
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  return decodeBlobToHtmlImage(blob);
 }
 
 /**

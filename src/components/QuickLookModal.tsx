@@ -288,6 +288,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         >
           <BlobImage
             blob={page.processedBlob}
+            blobId={page.processedBlobId}
             alt={`Xem nhanh trang ${index + 1}`}
             className="h-full w-full object-contain drop-shadow-2xl pointer-events-none"
           />

@@ -199,8 +199,29 @@ async function renderFlattenedPage(params: {
   const unbakedAnnotations = (page.annotations ?? []).filter((a) => !a.baked);
   const hasRedactions = unbakedRedactions.length > 0;
   const hasAnnotations = Boolean(bakeSignatures && unbakedAnnotations.length > 0);
+  const directMime: 'image/jpeg' | 'image/png' = page.processedBlob.type.includes('png')
+    ? 'image/png'
+    : 'image/jpeg';
 
-  const bitmap = await createImageBitmap(page.processedBlob);
+  let bitmap: ImageBitmap | null = null;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(page.processedBlob);
+    }
+  } catch {
+    bitmap = null;
+  }
+
+  if (!bitmap) {
+    const bytes = new Uint8Array(await page.processedBlob.arrayBuffer());
+    return {
+      bytes,
+      mimeType: directMime,
+      width: Math.max(1, page.width || 1200),
+      height: Math.max(1, page.height || 1600),
+    };
+  }
+
   try {
     const srcW = bitmap.width;
     const srcH = bitmap.height;
@@ -218,7 +239,7 @@ async function renderFlattenedPage(params: {
       const bytes = new Uint8Array(await page.processedBlob.arrayBuffer());
       return {
         bytes,
-        mimeType: page.processedBlob.type.includes('png') ? 'image/png' : 'image/jpeg',
+        mimeType: directMime,
         width: srcW,
         height: srcH,
       };

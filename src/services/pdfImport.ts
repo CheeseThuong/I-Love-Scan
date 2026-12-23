@@ -58,35 +58,39 @@ export async function renderPdfToBlobs(
         const height = Math.round(viewport.height);
 
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d', { alpha: false });
-        if (!ctx) {
-          throw new Error('Không thể khởi tạo Canvas 2D để dựng trang PDF.');
+        try {
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d', { alpha: false });
+          if (!ctx) {
+            throw new Error('Không thể khởi tạo Canvas 2D để dựng trang PDF.');
+          }
+
+          // Fill crisp white page background
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, width, height);
+
+          await page.render({
+            canvasContext: ctx,
+            viewport,
+          }).promise;
+
+          const rawBlob = await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob(
+              (b) =>
+                b
+                  ? resolve(b)
+                  : reject(new Error(`Không thể xuất Blob cho trang PDF ${pageNum}`)),
+              'image/jpeg',
+              0.92
+            );
+          });
+          const buf = await rawBlob.arrayBuffer();
+          blobs.push(new Blob([new Uint8Array(buf)], { type: rawBlob.type || 'image/jpeg' }));
+        } finally {
+          // Release canvas backing store immediately for Safari iOS RAM safety
+          releaseCanvas(canvas);
         }
-
-        // Fill crisp white page background
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, width, height);
-
-        await page.render({
-          canvasContext: ctx,
-          viewport,
-        }).promise;
-
-        const blob = await new Promise<Blob>((resolve, reject) => {
-          canvas.toBlob(
-            (b) =>
-              b
-                ? resolve(b)
-                : reject(new Error(`Không thể xuất Blob cho trang PDF ${pageNum}`)),
-            'image/jpeg',
-            0.92
-          );
-        });
-        // Release canvas backing store immediately for Safari iOS RAM safety
-        releaseCanvas(canvas);
-        blobs.push(blob);
       } finally {
         page.cleanup();
       }

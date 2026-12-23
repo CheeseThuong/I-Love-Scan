@@ -6,47 +6,23 @@ import type {
   OcrStage,
   TransferableImage,
 } from '../../types/workers';
-import { releaseCanvas } from '../../utils/canvasMemory';
+import { formatVietnameseError } from '../../utils/errorMessages';
+import {
+  cloneToDetachedBlob,
+  decodeBlobToRgba,
+  supportsReliableWorkerOffscreenCanvas,
+} from '../../utils/imageDecode';
 import { TaskQueue } from '../../utils/serialQueue';
 import type { OcrRecognizeOutput } from '../ocr/IOcrEngine';
 
-function supportsWorkerOffscreenCanvas(): boolean {
-  return typeof OffscreenCanvas !== 'undefined';
-}
-
 async function decodeBlobToRawRgba(blob: Blob): Promise<TransferableImage> {
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Không thể giải mã ảnh cho OCR trên WebKit.'));
-      el.src = url;
-    });
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    try {
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) throw new Error('Không thể khởi tạo Canvas 2D cho OCR.');
-      ctx.drawImage(img, 0, 0, w, h);
-      const imageData = ctx.getImageData(0, 0, w, h);
-      const copy = new Uint8ClampedArray(imageData.data.byteLength);
-      copy.set(imageData.data);
-      return {
-        buffer: copy.buffer,
-        mimeType: 'application/octet-stream',
-        rawWidth: w,
-        rawHeight: h,
-      };
-    } finally {
-      releaseCanvas(canvas);
-    }
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  const decoded = await decodeBlobToRgba(blob, 2400);
+  return {
+    buffer: decoded.bytes.buffer as ArrayBuffer,
+    mimeType: 'application/octet-stream',
+    rawWidth: decoded.width,
+    rawHeight: decoded.height,
+  };
 }
 
 export interface OcrProgressUpdate {
@@ -138,12 +114,12 @@ class OcrWorkerClient {
             rotatedThumbnailBlob: msg.rotatedThumbnailBlob,
           });
         } else {
-          entry.reject(new Error(msg.error));
+          entry.reject(new Error(formatVietnameseError(msg.error)));
         }
         this.scheduleIdleTerminate();
       };
       this.worker.onerror = (err) => {
-        const error = new Error(err.message || 'OCR worker error');
+        const error = new Error(formatVietnameseError(err.message || 'OCR worker error'));
         for (const [, entry] of this.pending) {
           entry.reject(error);
         }
@@ -163,9 +139,10 @@ class OcrWorkerClient {
       const id = `ocr_${++this.seq}`;
       const profile = getDeviceProfile();
       const engine = options?.engine ?? 'tesseract';
+      const { blob: detachedBlob } = await cloneToDetachedBlob(blob);
       const rawImage =
-        engine === 'paddle-onnx' && !supportsWorkerOffscreenCanvas()
-          ? await decodeBlobToRawRgba(blob)
+        engine === 'paddle-onnx' && !supportsReliableWorkerOffscreenCanvas()
+          ? await decodeBlobToRawRgba(detachedBlob)
           : undefined;
       const worker = this.getWorker();
 
@@ -179,7 +156,7 @@ class OcrWorkerClient {
           id,
           type: 'recognize',
           payload: {
-            blob,
+            blob: detachedBlob,
             language,
             autoOrient: options?.autoOrient ?? true,
             enableHandwritingVietOcr: options?.enableHandwritingVietOcr ?? true,

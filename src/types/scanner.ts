@@ -180,15 +180,68 @@ export interface ScannerDocument {
   updatedAt: number;
 }
 
+/** Independent editable state for one side (Front or Back) of a 2-side CCCD / ID Card */
+export interface CccdSideState {
+  originalBlobId: string;
+  /** Hydrated detached Blob in memory (never a stale File or native WebKit IDB Blob) */
+  originalBlob: Blob;
+  processedBlobId?: string;
+  processedBlob?: Blob;
+  originalWidth: number;
+  originalHeight: number;
+  /** Normalized [0..1] corners ordered [TL, TR, BR, BL] */
+  corners: QuadPoints;
+  detectionMethod: DetectionMethod;
+  detectionConfidence: number;
+  rotation: RotationAngle;
+  filter: FilterMode;
+  brightness: number;
+  contrast: number;
+  antiGlare: number;
+  autoRectify: boolean;
+}
+
+export interface CccdLayoutConfig {
+  /** Standard portrait A4 output dimensions (1556 x 2200) */
+  pageWidth: number;
+  pageHeight: number;
+  /** ISO/IEC 7810 ID-1 ratio: 85.6 / 53.98 ≈ 1.5858 */
+  cardAspectRatio: number;
+  /** Sync filter/tone adjustments across front & back sides */
+  syncFilters?: boolean;
+}
+
+export interface CccdPageData {
+  front: CccdSideState;
+  back: CccdSideState;
+  layout: CccdLayoutConfig;
+}
+
+export interface StoredBlobRecord {
+  id: string;
+  bytes: Uint8Array;
+  type: string;
+  size: number;
+  createdAt: number;
+}
+
 export interface ScannerPage {
   id: string;
   documentId: string;
   order: number;
-  /** Original image normalized to <= 2400px long edge, stored strictly as Blob */
+  /** Page kind: standard single scan or dual-side CCCD/ID card composed on A4 */
+  pageKind?: 'standard' | 'cccd';
+  /** Durable immutable blobId references stored in `blobs` IndexedDB table */
+  originalBlobId?: string;
+  processedBlobId?: string;
+  thumbnailBlobId?: string;
+  /** Independent Front & Back original sources + corners/filters for 2-side CCCD pages */
+  cccd?: CccdPageData;
+  /** Original image normalized/detached in memory, stored durably via originalBlobId */
   originalBlob: Blob;
-  /** Perspective-warped & filtered scan image, stored strictly as Blob */
+  /** Perspective-warped & filtered scan image, stored durably via processedBlobId */
   processedBlob: Blob;
-  /** Lightweight <= 360px preview thumbnail, stored strictly as Blob */
+  /** Lightweight <= 360px preview thumbnail, stored durably via thumbnailBlobId */
   thumbnailBlob: Blob;
   originalWidth: number;
   originalHeight: number;

@@ -12,33 +12,36 @@ import type {
   ExportSignatureAssetInput,
 } from '../../types/workers';
 import { releaseCanvas } from '../../utils/canvasMemory';
+import { formatVietnameseError } from '../../utils/errorMessages';
 import { drawRedactionRectsOnCanvas } from '../../utils/flattenAnnotations';
+import {
+  cloneToDetachedBlob,
+  decodeBlobToHtmlImage,
+  supportsReliableWorkerOffscreenCanvas,
+} from '../../utils/imageDecode';
 import { TaskQueue } from '../../utils/serialQueue';
 
-function supportsWorkerOffscreenCanvas(): boolean {
-  return (
-    typeof OffscreenCanvas !== 'undefined' &&
-    typeof OffscreenCanvas.prototype?.convertToBlob === 'function'
-  );
-}
-
 /**
- * Fallback main-thread True Pixel Redaction & resize flattener ONLY for WebKit/Safari
- * environments where Worker OffscreenCanvas is unavailable. Heavy PDF/DOCX/ZIP assembly
- * still executes 100% inside `export.worker.ts`.
+ * Fallback main-thread True Pixel Redaction & resize flattener for WebKit/Safari
+ * environments where Worker OffscreenCanvas / createImageBitmap is unreliable.
+ * Heavy PDF/DOCX/ZIP assembly still executes 100% inside `export.worker.ts`.
  */
 async function preFlattenPagesForWebKit(
   pages: ExportPageInput[],
   signatures: ExportSignatureAssetInput[],
   options: { maxLongEdge: number; mimeType: 'image/jpeg' | 'image/png'; quality: number; bakeSignatures: boolean }
 ): Promise<ExportPageInput[]> {
-  if (supportsWorkerOffscreenCanvas() || typeof document === 'undefined') {
+  if (supportsReliableWorkerOffscreenCanvas() || typeof document === 'undefined') {
     return pages;
   }
   const sigMap = new Map(signatures.map((s) => [s.id, s.blob]));
   const result: ExportPageInput[] = [];
 
   for (const page of pages) {
+    const { blob: detachedBlob } = await cloneToDetachedBlob(
+      page.processedBlob,
+      page.processedBlob.type || 'image/jpeg'
+    );
     const unbakedRedactions = (page.redactions ?? []).filter((r) => !r.baked);
     const unbakedAnnotations = (page.annotations ?? []).filter((a) => !a.baked);
     const hasRedactions = unbakedRedactions.length > 0;
@@ -48,31 +51,37 @@ async function preFlattenPagesForWebKit(
       hasRedactions ||
       hasAnnotations ||
       longEdge > options.maxLongEdge ||
-      options.mimeType === 'image/png';
+      (options.mimeType === 'image/png' && !detachedBlob.type.includes('png')) ||
+      (options.mimeType === 'image/jpeg' && !detachedBlob.type.includes('jpeg'));
 
     if (!needsWork) {
-      result.push(page);
+      result.push({ ...page, processedBlob: detachedBlob });
       continue;
     }
 
-    const bitmap = await createImageBitmap(page.processedBlob);
+    const img = await decodeBlobToHtmlImage(detachedBlob);
     const canvas = document.createElement('canvas');
     try {
-      const scale = Math.max(bitmap.width, bitmap.height) > options.maxLongEdge
-        ? options.maxLongEdge / Math.max(bitmap.width, bitmap.height)
-        : 1;
-      const outW = Math.max(32, Math.round(bitmap.width * scale));
-      const outH = Math.max(32, Math.round(bitmap.height * scale));
+      const natW = img.naturalWidth || page.width || 1200;
+      const natH = img.naturalHeight || page.height || 1600;
+      const scale =
+        Math.max(natW, natH) > options.maxLongEdge
+          ? options.maxLongEdge / Math.max(natW, natH)
+          : 1;
+      const outW = Math.max(32, Math.round(natW * scale));
+      const outH = Math.max(32, Math.round(natH * scale));
       canvas.width = outW;
       canvas.height = outH;
       const ctx = canvas.getContext('2d', { willReadFrequently: hasRedactions });
       if (!ctx) {
-        result.push(page);
+        result.push({ ...page, processedBlob: detachedBlob });
         continue;
       }
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, outW, outH);
-      ctx.drawImage(bitmap, 0, 0, outW, outH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, outW, outH);
 
       if (unbakedRedactions.length > 0) {
         drawRedactionRectsOnCanvas(ctx, unbakedRedactions, outW, outH);
@@ -82,34 +91,39 @@ async function preFlattenPagesForWebKit(
         for (const ann of unbakedAnnotations) {
           const sigBlob = sigMap.get(ann.signatureId);
           if (!sigBlob) continue;
-          const sigBmp = await createImageBitmap(sigBlob);
-          try {
-            const ax = ann.x * outW;
-            const ay = ann.y * outH;
-            const aw = ann.width * outW;
-            const ah = ann.height * outH;
-            ctx.save();
-            ctx.globalAlpha = Math.max(0.05, Math.min(1, ann.opacity));
-            ctx.translate(ax + aw / 2, ay + ah / 2);
-            ctx.rotate((ann.rotation * Math.PI) / 180);
-            ctx.drawImage(sigBmp, -aw / 2, -ah / 2, aw, ah);
-            ctx.restore();
-          } finally {
-            sigBmp.close();
-          }
+          const sigImg = await decodeBlobToHtmlImage(sigBlob);
+          const ax = ann.x * outW;
+          const ay = ann.y * outH;
+          const aw = ann.width * outW;
+          const ah = ann.height * outH;
+          ctx.save();
+          ctx.globalAlpha = Math.max(0.05, Math.min(1, ann.opacity));
+          ctx.translate(ax + aw / 2, ay + ah / 2);
+          ctx.rotate((ann.rotation * Math.PI) / 180);
+          ctx.drawImage(sigImg, -aw / 2, -ah / 2, aw, ah);
+          ctx.restore();
         }
       }
 
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((b) => resolve(b), options.mimeType, options.quality)
       );
-      result.push(
-        blob
-          ? { ...page, processedBlob: blob, width: outW, height: outH }
-          : page
-      );
+      if (blob) {
+        const { blob: detachedOut } = await cloneToDetachedBlob(blob, options.mimeType);
+        result.push({
+          ...page,
+          processedBlob: detachedOut,
+          width: outW,
+          height: outH,
+          redactions: (page.redactions ?? []).map((r) => ({ ...r, baked: true })),
+          annotations: options.bakeSignatures
+            ? (page.annotations ?? []).map((a) => ({ ...a, baked: true }))
+            : page.annotations,
+        });
+      } else {
+        result.push({ ...page, processedBlob: detachedBlob });
+      }
     } finally {
-      bitmap.close();
       releaseCanvas(canvas);
     }
   }
@@ -198,12 +212,12 @@ class ExportWorkerClient {
             appliedQuality: msg.appliedQuality,
           });
         } else {
-          entry.reject(new Error(msg.error));
+          entry.reject(new Error(formatVietnameseError(msg.error)));
         }
         this.scheduleIdleTerminate();
       };
       this.worker.onerror = (err) => {
-        const error = new Error(err.message || 'Export worker error');
+        const error = new Error(formatVietnameseError(err.message || 'Export worker error'));
         for (const [, entry] of this.pending) {
           entry.reject(error);
         }

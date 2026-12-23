@@ -258,10 +258,25 @@ async function readIndexedDbState(page: Page): Promise<DbInspection> {
       const rawExports = await readStore<any>(db, 'exports');
       const signatures = await readStore<any>(db, 'signatures');
 
+      const blobMap = new Map<string, Blob>();
+      if (db.objectStoreNames.contains('blobs')) {
+        const rawBlobs = await readStore<any>(db, 'blobs');
+        for (const rec of rawBlobs) {
+          if (rec?.id && rec?.bytes) {
+            blobMap.set(rec.id, new Blob([rec.bytes], { type: rec.type || 'application/octet-stream' }));
+          }
+        }
+      }
+
+      const resolveStoredBlob = (inlineVal: any, blobId?: string): Blob | null => {
+        if (blobId && blobMap.has(blobId)) return blobMap.get(blobId)!;
+        return toBlob(inlineVal);
+      };
+
       const pages = [];
       for (const p of rawPages) {
-        const procBlob = toBlob(p.processedBlob);
-        const thumbBlob = toBlob(p.thumbnailBlob);
+        const procBlob = resolveStoredBlob(p.processedBlob, p.processedBlobId);
+        const thumbBlob = resolveStoredBlob(p.thumbnailBlob, p.thumbnailBlobId);
         const clippedWhitePct = procBlob ? await measureClippedWhite(procBlob) : 0;
         pages.push({
           id: p.id,
@@ -285,7 +300,7 @@ async function readIndexedDbState(page: Page): Promise<DbInspection> {
 
       const exports = [];
       for (const ex of rawExports) {
-        const expBlob = toBlob(ex.blob);
+        const expBlob = resolveStoredBlob(ex.blob, ex.blobId);
         let magicHeader = '';
         if (expBlob) {
           const buf = new Uint8Array(await expBlob.slice(0, 8).arrayBuffer());
@@ -498,13 +513,27 @@ test.describe('I Love Scan — Stage 4 Automated Mobile Matrix E2E', () => {
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
-      db.close();
       pages.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-      const raw = pages[0].processedBlob;
-      const blob: Blob =
-        raw instanceof Blob
-          ? raw
-          : new Blob([raw.bytes], { type: raw.type || 'image/jpeg' });
+      let blob: Blob | null = null;
+      if (pages[0]?.processedBlobId && db.objectStoreNames.contains('blobs')) {
+        const rec: any = await new Promise((resolve, reject) => {
+          const tx = db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').get(pages[0].processedBlobId);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        if (rec?.bytes) {
+          blob = new Blob([rec.bytes], { type: rec.type || 'image/jpeg' });
+        }
+      }
+      db.close();
+      if (!blob) {
+        const raw = pages[0].processedBlob;
+        blob =
+          raw instanceof Blob
+            ? raw
+            : new Blob([raw.bytes], { type: raw.type || 'image/jpeg' });
+      }
       const url = URL.createObjectURL(blob);
       try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {

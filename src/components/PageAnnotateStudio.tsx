@@ -126,9 +126,10 @@ export const PageAnnotateStudio: React.FC<PageAnnotateStudioProps> = ({
     h: Math.max(1, page.height || 1600),
   });
 
-  // Load page blob directly via ObjectURL (processedBlob with fallback to originalBlob)
+  // Load page blob directly via persistent blobId ObjectURL (processedBlob with fallback to originalBlob)
   const displayBlob = page.processedBlob ?? page.originalBlob;
-  const pageImageUrl = useObjectUrl(displayBlob);
+  const displayBlobId = page.processedBlob ? page.processedBlobId : page.originalBlobId;
+  const pageImageUrl = useObjectUrl(displayBlob, displayBlobId);
 
   const setActiveDragOp = (next: DragOp | null) => {
     dragOpRef.current = next;

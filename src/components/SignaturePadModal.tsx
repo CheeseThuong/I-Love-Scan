@@ -10,6 +10,7 @@ import {
 import type { SignatureAsset } from '../types/scanner';
 import { createId } from '../db/scannerDb';
 import { releaseCanvas } from '../utils/canvasMemory';
+import { decodeBlobToHtmlImage } from '../utils/imageDecode';
 import { MobileBottomSheet } from './MobileBottomSheet';
 
 type CreatorTab = 'draw' | 'type' | 'upload';
@@ -241,24 +242,23 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
     let cancelled = false;
 
     (async () => {
-      const bmp = await createImageBitmap(uploadedFile);
-      try {
-        if (cancelled) return;
-        const canvas = uploadCanvasRef.current;
-        if (!canvas) return;
+      const img = await decodeBlobToHtmlImage(uploadedFile);
+      if (cancelled) return;
+      const canvas = uploadCanvasRef.current;
+      if (!canvas) return;
 
-        const maxW = 680;
-        const maxH = 260;
-        const scale = Math.min(maxW / bmp.width, maxH / bmp.height, 1);
-        const drawW = Math.max(1, Math.round(bmp.width * scale));
-        const drawH = Math.max(1, Math.round(bmp.height * scale));
-        canvas.width = drawW;
-        canvas.height = drawH;
+      const maxW = 680;
+      const maxH = 260;
+      const scale = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1);
+      const drawW = Math.max(1, Math.round(img.naturalWidth * scale));
+      const drawH = Math.max(1, Math.round(img.naturalHeight * scale));
+      canvas.width = drawW;
+      canvas.height = drawH;
 
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.clearRect(0, 0, drawW, drawH);
-        ctx.drawImage(bmp, 0, 0, drawW, drawH);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.clearRect(0, 0, drawW, drawH);
+      ctx.drawImage(img, 0, 0, drawW, drawH);
 
         // Alpha-matting white paper removal: transparent for bright neutral paper, crisp opaque for dark/colored ink
         const imgData = ctx.getImageData(0, 0, drawW, drawH);
@@ -283,10 +283,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           }
         }
         ctx.putImageData(imgData, 0, 0);
-      } finally {
-        bmp.close();
-      }
-    })();
+    })().catch(() => undefined);
 
     return () => {
       cancelled = true;

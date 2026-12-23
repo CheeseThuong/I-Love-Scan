@@ -40,7 +40,14 @@ import type {
 import { useDebouncedRafCallback } from '../hooks/useDebouncedCallback';
 import { useVisualViewportOffset } from '../hooks/useVisualViewportOffset';
 import { exportClient } from '../services/workers/exportClient';
-import { createId, deleteExportRecord, saveExportRecord } from '../db/scannerDb';
+import {
+  createId,
+  deleteExportRecord,
+  resolvePageSourceBlob,
+  saveExportRecord,
+} from '../db/scannerDb';
+import { formatVietnameseError } from '../utils/errorMessages';
+import { cloneToDetachedBlob } from '../utils/imageDecode';
 import { buildSplitPlan } from '../utils/pageRanges';
 import {
   canUseWebShareFiles,
@@ -139,11 +146,11 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   const [docxMode, setDocxMode] = useState<DocxContentMode>('text-and-images');
   const [docxHeaderFooter, setDocxHeaderFooter] = useState(true);
 
-  // 2-Side CCCD to A4 state
+  // 2-Side CCCD to A4 state (detached Blobs so iOS Safari File handles never expire)
   const [cccdFrontPageId, setCccdFrontPageId] = useState<string>(pages[0]?.id ?? '');
   const [cccdBackPageId, setCccdBackPageId] = useState<string>(pages[1]?.id ?? '');
-  const [cccdFrontFile, setCccdFrontFile] = useState<File | null>(null);
-  const [cccdBackFile, setCccdBackFile] = useState<File | null>(null);
+  const [cccdFrontFile, setCccdFrontFile] = useState<Blob | null>(null);
+  const [cccdBackFile, setCccdBackFile] = useState<Blob | null>(null);
   const [composingCccd, setComposingCccd] = useState(false);
   const frontInputRef = useRef<HTMLInputElement | null>(null);
   const backInputRef = useRef<HTMLInputElement | null>(null);
@@ -335,7 +342,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
 
       await commitExportRecord(searchable ? 'searchable-pdf' : 'pdf', output);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi xuất PDF.');
+      setErrorMsg(formatVietnameseError(err, 'Lỗi xuất PDF'));
     } finally {
       setExporting(false);
       setProgressText('');
@@ -372,7 +379,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
         output
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi tách PDF.');
+      setErrorMsg(formatVietnameseError(err, 'Lỗi tách PDF'));
     } finally {
       setExporting(false);
       setProgressText('');
@@ -409,7 +416,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
         output
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi xuất ảnh.');
+      setErrorMsg(formatVietnameseError(err, 'Lỗi xuất ảnh'));
     } finally {
       setExporting(false);
       setProgressText('');
@@ -442,7 +449,7 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
 
       await commitExportRecord('docx', output);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi xuất Word.');
+      setErrorMsg(formatVietnameseError(err, 'Lỗi xuất Word'));
     } finally {
       setExporting(false);
       setProgressText('');
@@ -451,22 +458,24 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
   };
 
   const handleRunCccdCompose = async () => {
-    const frontBlob =
-      cccdFrontFile ?? pages.find((p) => p.id === cccdFrontPageId)?.originalBlob ?? null;
-    const backBlob =
-      cccdBackFile ?? pages.find((p) => p.id === cccdBackPageId)?.originalBlob ?? null;
-    if (!frontBlob || !backBlob) {
-      setErrorMsg('Vui lòng chọn đủ ảnh Mặt trước và Mặt sau CCCD.');
-      return;
-    }
     setComposingCccd(true);
     setErrorMsg(null);
     try {
+      const frontPage = pages.find((p) => p.id === cccdFrontPageId);
+      const backPage = pages.find((p) => p.id === cccdBackPageId);
+      const frontBlob =
+        cccdFrontFile ?? (frontPage ? await resolvePageSourceBlob(frontPage) : null);
+      const backBlob =
+        cccdBackFile ?? (backPage ? await resolvePageSourceBlob(backPage) : null);
+      if (!frontBlob || !backBlob) {
+        setErrorMsg('Vui lòng chọn đủ ảnh Mặt trước và Mặt sau CCCD.');
+        return;
+      }
       await onComposeCccdBlobs(frontBlob, backBlob);
       setCccdFrontFile(null);
       setCccdBackFile(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi ghép 2 mặt CCCD.');
+      setErrorMsg(formatVietnameseError(err, 'Lỗi ghép 2 mặt CCCD'));
     } finally {
       setComposingCccd(false);
     }
@@ -1515,6 +1524,11 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                       pages.find((p) => p.id === cccdFrontPageId)?.thumbnailBlob ??
                       null
                     }
+                    blobId={
+                      cccdFrontFile
+                        ? null
+                        : pages.find((p) => p.id === cccdFrontPageId)?.thumbnailBlobId
+                    }
                     alt="Mặt trước"
                     className="max-h-full max-w-full rounded object-contain"
                     fallback={<span className="text-xs text-zinc-400">Chưa chọn ảnh</span>}
@@ -1524,11 +1538,16 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                   ref={frontInputRef}
                   type="file"
                   accept="image/*"
+                  aria-label="Tải ảnh mặt trước CCCD"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0] ?? null;
-                    if (f) setCccdFrontFile(f);
                     e.target.value = '';
+                    if (f) {
+                      void cloneToDetachedBlob(f, f.type || 'image/jpeg')
+                        .then(({ blob }) => setCccdFrontFile(blob))
+                        .catch((err) => setErrorMsg(formatVietnameseError(err, 'Lỗi đọc ảnh mặt trước')));
+                    }
                   }}
                 />
               </div>
@@ -1565,6 +1584,11 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                       pages.find((p) => p.id === cccdBackPageId)?.thumbnailBlob ??
                       null
                     }
+                    blobId={
+                      cccdBackFile
+                        ? null
+                        : pages.find((p) => p.id === cccdBackPageId)?.thumbnailBlobId
+                    }
                     alt="Mặt sau"
                     className="max-h-full max-w-full rounded object-contain"
                     fallback={<span className="text-xs text-zinc-400">Chưa chọn ảnh</span>}
@@ -1574,11 +1598,16 @@ export const ExportStudio: React.FC<ExportStudioProps> = ({
                   ref={backInputRef}
                   type="file"
                   accept="image/*"
+                  aria-label="Tải ảnh mặt sau CCCD"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0] ?? null;
-                    if (f) setCccdBackFile(f);
                     e.target.value = '';
+                    if (f) {
+                      void cloneToDetachedBlob(f, f.type || 'image/jpeg')
+                        .then(({ blob }) => setCccdBackFile(blob))
+                        .catch((err) => setErrorMsg(formatVietnameseError(err, 'Lỗi đọc ảnh mặt sau')));
+                    }
                   }}
                 />
               </div>

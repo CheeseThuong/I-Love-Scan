@@ -9,6 +9,7 @@ import type {
   VisionEngineStatus,
 } from '../../types/scanner';
 import type {
+  CccdSideClientInput,
   ComposeCccdOutput,
   ComposeCccdWire,
   IngestAndDetectOutput,
@@ -19,7 +20,13 @@ import type {
   WarpAndEnhanceOutput,
   WarpAndEnhanceWire,
 } from '../../types/workers';
-import { releaseCanvas } from '../../utils/canvasMemory';
+import {
+  cloneToDetachedBlob,
+  decodeBlobToRgba,
+  encodeRgbaToBlob,
+  supportsReliableWorkerOffscreenCanvas,
+} from '../../utils/imageDecode';
+import { formatVietnameseError } from '../../utils/errorMessages';
 import { TaskQueue } from '../../utils/serialQueue';
 
 export const OUTPUT_FORMAT_STORAGE_KEY = 'ils_output_format_v4';
@@ -54,77 +61,53 @@ interface PendingCall<T> {
   reject: (reason: Error) => void;
 }
 
-function supportsWorkerOffscreenCanvas(): boolean {
-  return (
-    typeof OffscreenCanvas !== 'undefined' &&
-    typeof OffscreenCanvas.prototype?.convertToBlob === 'function'
-  );
-}
+async function blobToTransferable(
+  detachedBlob: Blob,
+  maxDecodeEdge?: number
+): Promise<TransferableImage> {
+  const useMainThreadDecode =
+    !supportsReliableWorkerOffscreenCanvas() && typeof document !== 'undefined';
 
-async function decodeBlobToRawRgba(blob: Blob): Promise<TransferableImage> {
-  const bitmap = await createImageBitmap(blob);
-  const canvas = document.createElement('canvas');
-  try {
-    const srcLong = Math.max(bitmap.width, bitmap.height);
-    const scale = srcLong > 3200 ? 3200 / srcLong : 1;
-    const w = Math.max(16, Math.round(bitmap.width * scale));
-    const h = Math.max(16, Math.round(bitmap.height * scale));
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas 2D context không khả dụng.');
-    ctx.drawImage(bitmap, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const rgbaCopy = new Uint8ClampedArray(imgData.data);
+  if (useMainThreadDecode) {
+    const profile = getDeviceProfile();
+    const cap = maxDecodeEdge ?? (profile.isMobile ? 2400 : 3200);
+    const decoded = await decodeBlobToRgba(detachedBlob, cap);
     return {
-      buffer: rgbaCopy.buffer,
+      buffer: decoded.bytes.buffer as ArrayBuffer,
       mimeType: 'raw/rgba',
-      rawWidth: w,
-      rawHeight: h,
+      rawWidth: decoded.width,
+      rawHeight: decoded.height,
+      trueOriginalWidth: decoded.originalWidth,
+      trueOriginalHeight: decoded.originalHeight,
     };
-  } finally {
-    bitmap.close();
-    releaseCanvas(canvas);
   }
-}
 
-async function blobToTransferable(blob: Blob): Promise<TransferableImage> {
-  if (!supportsWorkerOffscreenCanvas() && typeof document !== 'undefined') {
-    return decodeBlobToRawRgba(blob);
-  }
-  const buffer = await blob.arrayBuffer();
+  const buffer = await detachedBlob.arrayBuffer();
   return {
     buffer,
-    mimeType: blob.type || 'image/jpeg',
+    mimeType: detachedBlob.type || 'image/jpeg',
   };
 }
 
 async function transferableToBlob(image: TransferableImage): Promise<Blob> {
-  if (image.mimeType === 'raw/rgba' && image.rawWidth && image.rawHeight && typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas');
-    try {
-      canvas.width = image.rawWidth;
-      canvas.height = image.rawHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas 2D context không khả dụng.');
-      const pixels = new Uint8ClampedArray(image.buffer);
-      ctx.putImageData(new ImageData(pixels, image.rawWidth, image.rawHeight), 0, 0);
-      const targetMime = image.encodeFormat === 'webp' ? 'image/webp' : 'image/jpeg';
-      const targetQ = image.encodeQuality ?? 0.94;
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), targetMime, targetQ)
-      );
-      if (blob) return blob;
-      const fallback = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.94)
-      );
-      if (fallback) return fallback;
-      throw new Error('Không thể mã hóa Blob từ Canvas.');
-    } finally {
-      releaseCanvas(canvas);
-    }
+  if (
+    image.mimeType === 'raw/rgba' &&
+    image.rawWidth &&
+    image.rawHeight &&
+    typeof document !== 'undefined'
+  ) {
+    return encodeRgbaToBlob(
+      image.buffer,
+      image.rawWidth,
+      image.rawHeight,
+      image.encodeFormat ?? 'jpeg',
+      image.encodeQuality ?? 0.94
+    );
   }
-  return new Blob([image.buffer], { type: image.mimeType || 'image/jpeg' });
+  const bytes = new Uint8Array(image.buffer);
+  const owned = new Uint8Array(bytes.byteLength);
+  owned.set(bytes);
+  return new Blob([owned], { type: image.mimeType || 'image/jpeg' });
 }
 
 class VisionWorkerClient {
@@ -160,11 +143,11 @@ class VisionWorkerClient {
         if (res.ok) {
           entry.resolve(res.data);
         } else {
-          entry.reject(new Error(res.error));
+          entry.reject(new Error(formatVietnameseError(res.error)));
         }
       };
       this.worker.onerror = (err) => {
-        const error = new Error(err.message || 'Vision worker error');
+        const error = new Error(formatVietnameseError(err.message || 'Vision worker error'));
         for (const [, entry] of this.pending) {
           entry.reject(error);
         }
@@ -214,8 +197,12 @@ class VisionWorkerClient {
     outputQuality?: number;
   }): Promise<IngestAndDetectOutput> {
     const profile = getDeviceProfile();
+    const preferRawOutput = !supportsReliableWorkerOffscreenCanvas();
+
     return this.heavyQueue.enqueue(async () => {
-      const image = await blobToTransferable(params.blob);
+      // Immediately copy bytes into an independent detached Blob so iOS File handles never expire
+      const { blob: detachedOriginal } = await cloneToDetachedBlob(params.blob);
+      const image = await blobToTransferable(detachedOriginal);
       const fmt = params.outputFormat ?? getOutputFormatPreference();
       const wire = await this.call<IngestAndDetectWire>(
         {
@@ -229,6 +216,7 @@ class VisionWorkerClient {
             maxLongEdge: params.maxLongEdge ?? profile.maxOutputSide,
             outputFormat: fmt,
             outputQuality: params.outputQuality ?? (fmt === 'webp' ? 0.95 : 0.94),
+            preferRawOutput,
           },
         },
         [image.buffer]
@@ -240,11 +228,11 @@ class VisionWorkerClient {
       ]);
 
       return {
-        originalBlob: params.blob,
+        originalBlob: detachedOriginal,
         processedBlob,
         thumbnailBlob,
-        originalWidth: wire.originalWidth,
-        originalHeight: wire.originalHeight,
+        originalWidth: image.trueOriginalWidth ?? wire.originalWidth,
+        originalHeight: image.trueOriginalHeight ?? wire.originalHeight,
         width: wire.width,
         height: wire.height,
         detection: wire.detection,
@@ -253,13 +241,18 @@ class VisionWorkerClient {
     });
   }
 
-  detectCorners(blob: Blob, useOnnx = true): Promise<CornerDetectionResult> {
+  detectCorners(
+    blob: Blob,
+    useOnnx = true,
+    options?: { minAreaFraction?: number }
+  ): Promise<CornerDetectionResult> {
     return this.heavyQueue.enqueue(async () => {
-      const image = await blobToTransferable(blob);
+      const { blob: detached } = await cloneToDetachedBlob(blob);
+      const image = await blobToTransferable(detached, 1200);
       return this.call<CornerDetectionResult>(
         {
           type: 'detect-corners',
-          payload: { image, useOnnx },
+          payload: { image, useOnnx, minAreaFraction: options?.minAreaFraction },
         },
         [image.buffer]
       );
@@ -299,8 +292,11 @@ class VisionWorkerClient {
     outputQuality?: number;
   }): Promise<WarpAndEnhanceOutput> {
     const profile = getDeviceProfile();
+    const preferRawOutput = !supportsReliableWorkerOffscreenCanvas();
+
     return this.heavyQueue.enqueue(async () => {
-      const originalImage = await blobToTransferable(params.originalBlob);
+      const { blob: detachedSource } = await cloneToDetachedBlob(params.originalBlob);
+      const originalImage = await blobToTransferable(detachedSource);
       const fmt = params.outputFormat ?? getOutputFormatPreference();
       const wire = await this.call<WarpAndEnhanceWire>(
         {
@@ -317,6 +313,7 @@ class VisionWorkerClient {
             maxLongEdge: params.maxLongEdge ?? profile.maxOutputSide,
             outputFormat: fmt,
             outputQuality: params.outputQuality ?? (fmt === 'webp' ? 0.95 : 0.94),
+            preferRawOutput,
           },
         },
         [originalImage.buffer]
@@ -339,42 +336,100 @@ class VisionWorkerClient {
   }
 
   composeCccd(params: {
-    frontBlob: Blob;
+    front?: CccdSideClientInput;
+    back?: CccdSideClientInput;
+    /** Legacy convenience aliases */
+    frontBlob?: Blob;
     frontCorners?: QuadPoints;
-    backBlob: Blob;
+    backBlob?: Blob;
     backCorners?: QuadPoints;
     useOnnx?: boolean;
     filter?: FilterMode;
+    pageRotation?: RotationAngle;
+    pageWidth?: number;
+    pageHeight?: number;
   }): Promise<ComposeCccdOutput> {
+    const preferRawOutput = !supportsReliableWorkerOffscreenCanvas();
+
     return this.heavyQueue.enqueue(async () => {
-      const [frontImage, backImage] = await Promise.all([
-        blobToTransferable(params.frontBlob),
-        blobToTransferable(params.backBlob),
+      const frontRawBlob = params.front?.blob ?? params.frontBlob;
+      const backRawBlob = params.back?.blob ?? params.backBlob;
+      if (!frontRawBlob || !backRawBlob) {
+        throw new Error('Cần đủ ảnh Mặt trước và Mặt sau để ghép trang CCCD A4.');
+      }
+
+      const [{ blob: detachedFront }, { blob: detachedBack }] = await Promise.all([
+        cloneToDetachedBlob(frontRawBlob),
+        cloneToDetachedBlob(backRawBlob),
       ]);
 
+      // Decode serially on constrained devices to minimize peak Canvas RAM
+      const frontImage = await blobToTransferable(detachedFront, 2200);
+      const backImage = await blobToTransferable(detachedBack, 2200);
+
+      const defaultFilter = params.filter ?? 'auto-pro';
       const wire = await this.call<ComposeCccdWire>(
         {
           type: 'compose-cccd',
           payload: {
-            frontImage,
-            frontCorners: params.frontCorners,
-            backImage,
-            backCorners: params.backCorners,
+            front: {
+              image: frontImage,
+              corners: params.front?.corners ?? params.frontCorners,
+              rotation: params.front?.rotation ?? 0,
+              filter: params.front?.filter ?? defaultFilter,
+              brightness: params.front?.brightness ?? 0,
+              contrast: params.front?.contrast ?? 0,
+              antiGlare: params.front?.antiGlare ?? 50,
+              autoRectify: params.front?.autoRectify ?? true,
+            },
+            back: {
+              image: backImage,
+              corners: params.back?.corners ?? params.backCorners,
+              rotation: params.back?.rotation ?? 0,
+              filter: params.back?.filter ?? defaultFilter,
+              brightness: params.back?.brightness ?? 0,
+              contrast: params.back?.contrast ?? 0,
+              antiGlare: params.back?.antiGlare ?? 50,
+              autoRectify: params.back?.autoRectify ?? true,
+            },
             useOnnx: params.useOnnx ?? true,
-            filter: params.filter ?? 'auto-pro',
+            defaultFilter,
+            pageRotation: params.pageRotation ?? 0,
+            pageWidth: params.pageWidth ?? 1556,
+            pageHeight: params.pageHeight ?? 2200,
+            preferRawOutput,
           },
         },
         [frontImage.buffer, backImage.buffer]
       );
 
-      const [processedBlob, thumbnailBlob] = await Promise.all([
-        transferableToBlob(wire.processedImage),
-        transferableToBlob(wire.thumbnailImage),
-      ]);
+      // Encode sequentially to keep iOS Safari Canvas peak RAM minimal
+      const processedBlob = await transferableToBlob(wire.processedImage);
+      const thumbnailBlob = await transferableToBlob(wire.thumbnailImage);
+      const frontProcessedBlob = await transferableToBlob(wire.frontProcessedImage);
+      const backProcessedBlob = await transferableToBlob(wire.backProcessedImage);
+
+      // Create an independent detached copy for originalBlob (NEVER alias processedBlob!)
+      const { blob: originalSheetCopy } = await cloneToDetachedBlob(processedBlob);
+
       return {
-        originalBlob: processedBlob,
+        originalBlob: originalSheetCopy,
         processedBlob,
         thumbnailBlob,
+        frontOriginalBlob: detachedFront,
+        backOriginalBlob: detachedBack,
+        frontProcessedBlob,
+        backProcessedBlob,
+        frontMeta: {
+          ...wire.frontMeta,
+          originalWidth: frontImage.trueOriginalWidth ?? wire.frontMeta.originalWidth,
+          originalHeight: frontImage.trueOriginalHeight ?? wire.frontMeta.originalHeight,
+        },
+        backMeta: {
+          ...wire.backMeta,
+          originalWidth: backImage.trueOriginalWidth ?? wire.backMeta.originalWidth,
+          originalHeight: backImage.trueOriginalHeight ?? wire.backMeta.originalHeight,
+        },
         width: wire.width,
         height: wire.height,
         durationMs: wire.durationMs,

@@ -12,6 +12,8 @@ import type {
   VisionEngineStatus,
 } from '../types/scanner';
 import type {
+  CccdSideComposeMeta,
+  CccdSideWireInput,
   ComposeCccdWire,
   IngestAndDetectWire,
   TransferableImage,
@@ -33,6 +35,11 @@ import {
 import { assertNormalizedQuad } from '../core/geometry';
 import { applyImageFilterV3 } from '../core/imageFilters';
 import { MatScope, type CvMat, type CvModule } from './vision/cvTypes';
+import {
+  CCCD_A4_HEIGHT,
+  CCCD_A4_WIDTH,
+  composeCccdA4FromMats,
+} from './vision/cccdComposer';
 import { OpenCvDocDetector } from './vision/OpenCvDocDetector';
 import { OnnxDocDetector, type OnnxModelSource } from './vision/OnnxDocDetector';
 import { executeSinglePassGeometry } from './vision/singlePassWarp';
@@ -271,11 +278,56 @@ async function sourceToRgbaMat(
  *  - Lightweight thumbnail JPEG (long edge <= 360px, quality 0.75) as a Transferable ArrayBuffer
  * Falls back cleanly to raw RGBA Transferable ArrayBuffers on WebKit/Safari builds without OffscreenCanvas.
  */
+async function rgbaMatToSingleTransferable(
+  rgbaMat: CvMat,
+  format: ProcessedOutputFormat = 'jpeg',
+  quality?: number,
+  preferRawOutput = false
+): Promise<TransferableImage> {
+  const width = rgbaMat.cols;
+  const height = rgbaMat.rows;
+  const rgbaCopy = new Uint8ClampedArray(rgbaMat.data);
+  const targetQ =
+    quality ??
+    (format === 'webp' ? DEFAULT_PROCESSED_WEBP_QUALITY : DEFAULT_PROCESSED_JPEG_QUALITY);
+
+  if (preferRawOutput || !hasWorkerOffscreenCanvas()) {
+    return {
+      buffer: rgbaCopy.buffer,
+      mimeType: 'raw/rgba',
+      rawWidth: width,
+      rawHeight: height,
+      encodeFormat: format,
+      encodeQuality: targetQ,
+    };
+  }
+
+  const imageData = new ImageData(rgbaCopy, width, height);
+  const canvas = new OffscreenCanvas(width, height);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('OffscreenCanvas 2D context không khả dụng.');
+    ctx.putImageData(imageData, 0, 0);
+    const blob =
+      format === 'webp'
+        ? await canvas.convertToBlob({ type: 'image/webp', quality: targetQ })
+        : await canvas.convertToBlob({ type: 'image/jpeg', quality: targetQ });
+    const finalBlob =
+      format === 'webp' && blob.type !== 'image/webp'
+        ? await canvas.convertToBlob({ type: 'image/jpeg', quality: DEFAULT_PROCESSED_JPEG_QUALITY })
+        : blob;
+    return blobToTransferable(finalBlob);
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
 async function rgbaMatToTransferables(
   cv: CvModule,
   rgbaMat: CvMat,
   format: ProcessedOutputFormat = 'jpeg',
-  quality?: number
+  quality?: number,
+  preferRawOutput = false
 ): Promise<{
   processedImage: TransferableImage;
   thumbnailImage: TransferableImage;
@@ -293,7 +345,7 @@ async function rgbaMatToTransferables(
   const thumbW = Math.max(1, Math.round(width * thumbScale));
   const thumbH = Math.max(1, Math.round(height * thumbScale));
 
-  if (!hasWorkerOffscreenCanvas()) {
+  if (preferRawOutput || !hasWorkerOffscreenCanvas()) {
     const thumbScope = new MatScope();
     try {
       const thumbMat = thumbScope.track(new cv.Mat());
@@ -598,7 +650,8 @@ async function warpAndEnhanceSource(
   autoRectify = true,
   outputFormat: ProcessedOutputFormat = 'jpeg',
   outputQuality?: number,
-  detectMs = 0
+  detectMs = 0,
+  preferRawOutput = false
 ): Promise<WarpAndEnhanceWire> {
   const start = performance.now();
   const cv = await loadOpenCV();
@@ -660,7 +713,7 @@ async function warpAndEnhanceSource(
     }
 
     const { processedImage, thumbnailImage, width, height } =
-      await rgbaMatToTransferables(cv, finalMat, outputFormat, outputQuality);
+      await rgbaMatToTransferables(cv, finalMat, outputFormat, outputQuality, preferRawOutput);
 
     const totalMs = Math.round(performance.now() - start);
     const rectification: RectificationReport = {
@@ -703,109 +756,135 @@ async function warpAndEnhanceSource(
   }
 }
 
-// ==================== 2-SIDE CCCD A4 COMPOSITION ====================
+// ==================== 2-SIDE CCCD A4 COMPOSITION (INDEPENDENT FRONT & BACK) ====================
 
 async function composeCccdA4(params: {
-  frontImage: TransferableImage;
-  frontCorners?: QuadPoints;
-  backImage: TransferableImage;
-  backCorners?: QuadPoints;
+  front: CccdSideWireInput;
+  back: CccdSideWireInput;
   useOnnx: boolean;
-  filter: FilterMode;
+  defaultFilter: FilterMode;
+  pageRotation?: RotationAngle;
+  pageWidth?: number;
+  pageHeight?: number;
+  preferRawOutput?: boolean;
 }): Promise<ComposeCccdWire> {
   const start = performance.now();
   await ensureInitialized();
   const cv = await loadOpenCV();
 
-  const A4_W = 1654;
-  const A4_H = 2339;
-  const CARD_W = 1080;
-  const CARD_H = Math.round(CARD_W / 1.5858);
+  const pageW = params.pageWidth ?? CCCD_A4_WIDTH;
+  const pageH = params.pageHeight ?? CCCD_A4_HEIGHT;
+  const preferRaw = Boolean(params.preferRawOutput);
 
-  const frontSource = await decodeTransferableSource(params.frontImage);
-  const backSource = await decodeTransferableSource(params.backImage);
+  const frontSource = await decodeTransferableSource(params.front.image);
+  const backSource = await decodeTransferableSource(params.back.image);
 
   const scope = new MatScope();
   try {
-    const prepareCard = async (
-      source: DecodedSource,
-      providedCorners?: QuadPoints
-    ): Promise<CvMat> => {
-      const srcMat = await sourceToRgbaMat(cv, source, MAX_OUTPUT_SIDE, scope);
-      let quad = providedCorners;
-      if (!quad) {
-        const det = await detectCornersOnMat(srcMat, {
-          useOnnx: params.useOnnx,
-          liveMode: false,
-          minAreaFraction: 0.03,
-        });
-        quad = det.corners;
+    const frontSrcMat = await sourceToRgbaMat(cv, frontSource, MAX_OUTPUT_SIDE, scope);
+    const backSrcMat = await sourceToRgbaMat(cv, backSource, MAX_OUTPUT_SIDE, scope);
+
+    const resolveSideDetection = async (
+      srcMat: CvMat,
+      sideInput: CccdSideWireInput
+    ): Promise<{ corners: QuadPoints; method: DetectionMethod; confidence: number }> => {
+      if (sideInput.corners) {
+        return {
+          corners: assertNormalizedQuad(
+            clampQuad(orderQuadPoints(sideInput.corners)),
+            'composeCccdA4:provided'
+          ),
+          method: 'opencv',
+          confidence: 1,
+        };
       }
-
-      const warped = executeSinglePassGeometry(
-        cv,
-        srcMat,
-        quad,
-        { maxLongEdge: 1600, autoRectify: true, userRotation: 0 },
-        scope
-      ).mat;
-
-      let landscape = warped;
-      if (warped.rows > warped.cols) {
-        landscape = scope.track(new cv.Mat());
-        cv.rotate(warped, landscape, cv.ROTATE_90_CLOCKWISE);
-      }
-
-      const { mat: enhanced } = applyImageFilterV3(
-        cv,
-        landscape,
-        { filter: params.filter, brightness: 0, contrast: 0, antiGlare: 50 },
-        scope
-      );
-      const fitted = scope.track(new cv.Mat());
-      cv.resize(enhanced, fitted, new cv.Size(CARD_W, CARD_H), 0, 0, cv.INTER_CUBIC);
-      return fitted;
+      const det = await detectCornersOnMat(srcMat, {
+        useOnnx: params.useOnnx,
+        liveMode: false,
+        minAreaFraction: 0.03,
+      });
+      return {
+        corners: det.corners,
+        method: det.method,
+        confidence: det.confidence,
+      };
     };
 
-    const frontCard = await prepareCard(frontSource, params.frontCorners);
-    const backCard = await prepareCard(backSource, params.backCorners);
+    const frontDet = await resolveSideDetection(frontSrcMat, params.front);
+    const backDet = await resolveSideDetection(backSrcMat, params.back);
 
-    const a4Canvas = scope.track(
-      new cv.Mat(A4_H, A4_W, cv.CV_8UC4, new cv.Scalar(255, 255, 255, 255))
-    );
-
-    const marginX = Math.round((A4_W - CARD_W) / 2);
-    const topY = Math.round(A4_H * 0.16);
-    const bottomY = topY + CARD_H + Math.round(A4_H * 0.09);
-
-    const frontRoi = scope.track(a4Canvas.roi(new cv.Rect(marginX, topY, CARD_W, CARD_H)));
-    frontCard.copyTo(frontRoi);
-
-    const backRoi = scope.track(a4Canvas.roi(new cv.Rect(marginX, bottomY, CARD_W, CARD_H)));
-    backCard.copyTo(backRoi);
-
-    const borderColor = new cv.Scalar(203, 213, 225, 255);
-    cv.rectangle(
-      a4Canvas,
-      { x: marginX, y: topY },
-      { x: marginX + CARD_W, y: topY + CARD_H },
-      borderColor,
-      2
-    );
-    cv.rectangle(
-      a4Canvas,
-      { x: marginX, y: bottomY },
-      { x: marginX + CARD_W, y: bottomY + CARD_H },
-      borderColor,
-      2
+    const composed = composeCccdA4FromMats(
+      cv,
+      frontSrcMat,
+      {
+        corners: frontDet.corners,
+        rotation: params.front.rotation ?? 0,
+        filter: params.front.filter ?? params.defaultFilter,
+        brightness: params.front.brightness ?? 0,
+        contrast: params.front.contrast ?? 0,
+        antiGlare: params.front.antiGlare ?? 50,
+        autoRectify: params.front.autoRectify ?? true,
+      },
+      backSrcMat,
+      {
+        corners: backDet.corners,
+        rotation: params.back.rotation ?? 0,
+        filter: params.back.filter ?? params.defaultFilter,
+        brightness: params.back.brightness ?? 0,
+        contrast: params.back.contrast ?? 0,
+        antiGlare: params.back.antiGlare ?? 50,
+        autoRectify: params.back.autoRectify ?? true,
+      },
+      {
+        pageWidth: pageW,
+        pageHeight: pageH,
+        pageRotation: params.pageRotation ?? 0,
+      },
+      scope
     );
 
     const { processedImage, thumbnailImage, width, height } =
-      await rgbaMatToTransferables(cv, a4Canvas, 'jpeg', 0.94);
+      await rgbaMatToTransferables(cv, composed.a4Mat, 'jpeg', 0.94, preferRaw);
+    const frontProcessedImage = await rgbaMatToSingleTransferable(
+      composed.frontCardMat,
+      'jpeg',
+      0.92,
+      preferRaw
+    );
+    const backProcessedImage = await rgbaMatToSingleTransferable(
+      composed.backCardMat,
+      'jpeg',
+      0.92,
+      preferRaw
+    );
+
+    const frontMeta: CccdSideComposeMeta = {
+      corners: frontDet.corners,
+      detectionMethod: frontDet.method,
+      detectionConfidence: frontDet.confidence,
+      originalWidth: frontSource.width,
+      originalHeight: frontSource.height,
+      width: composed.cardWidth,
+      height: composed.cardHeight,
+    };
+
+    const backMeta: CccdSideComposeMeta = {
+      corners: backDet.corners,
+      detectionMethod: backDet.method,
+      detectionConfidence: backDet.confidence,
+      originalWidth: backSource.width,
+      originalHeight: backSource.height,
+      width: composed.cardWidth,
+      height: composed.cardHeight,
+    };
 
     return {
       processedImage,
       thumbnailImage,
+      frontProcessedImage,
+      backProcessedImage,
+      frontMeta,
+      backMeta,
       width,
       height,
       durationMs: Math.round(performance.now() - start),
@@ -867,7 +946,11 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
       case 'detect-corners': {
         const source = await decodeTransferableSource(req.payload.image);
         try {
-          const detection = await detectCornersOnSource(source, req.payload.useOnnx);
+          const detection = await detectCornersOnSource(
+            source,
+            req.payload.useOnnx,
+            req.payload.minAreaFraction
+          );
           const res: VisionResponse = {
             id: req.id,
             ok: true,
@@ -891,6 +974,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
           maxLongEdge,
           outputFormat,
           outputQuality,
+          preferRawOutput,
         } = req.payload;
         const capEdge = Math.min(maxLongEdge, MAX_OUTPUT_SIDE);
 
@@ -913,7 +997,8 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             autoRectify,
             outputFormat ?? 'jpeg',
             outputQuality,
-            detection.durationMs
+            detection.durationMs,
+            Boolean(preferRawOutput)
           );
 
           const data: IngestAndDetectWire = {
@@ -958,6 +1043,7 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
           maxLongEdge,
           outputFormat,
           outputQuality,
+          preferRawOutput,
         } = req.payload;
         const source = await decodeTransferableSource(originalImage);
         try {
@@ -972,7 +1058,9 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
             maxLongEdge,
             autoRectify,
             outputFormat ?? 'jpeg',
-            outputQuality
+            outputQuality,
+            0,
+            Boolean(preferRawOutput)
           );
           const res: VisionResponse = {
             id: req.id,
@@ -1001,6 +1089,8 @@ self.onmessage = async (event: MessageEvent<VisionRequest>) => {
         self.postMessage(res, [
           output.processedImage.buffer,
           output.thumbnailImage.buffer,
+          output.frontProcessedImage.buffer,
+          output.backProcessedImage.buffer,
         ]);
         break;
       }
